@@ -4,7 +4,7 @@
 #   docker compose --profile <model> up -d
 #   docker compose --profile <model> down
 #
-# Profiles: gpt-oss | nemotron | qwen36 | devstral
+# Profiles: gpt-oss | nemotron | qwen36 | devstral | llama-qwen36
 # Only one model at a time (single GPU).
 #
 # Prerequisites:
@@ -109,6 +109,63 @@ services:
       - --reasoning-parser=qwen3
       - '--override-generation-config={"max_new_tokens": 8192}'
       - --served-model-name=qwen36
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B Q4_K_M  (SWE-bench 73.4% | 262K native ctx | llama.cpp)
+  #
+  # Strategy: MoE expert weights (~18GB) offloaded to CPU RAM via -ot regex.
+  # Only non-expert weights (~3-4GB) + KV cache on GPU → ~20GB free for KV.
+  #
+  # VRAM math:
+  #   Non-expert weights:  ~4 GB
+  #   KV cache (q8_0, 4 slots × 131K, 10 attn layers): ~11 GB
+  #   DeltaNet states (54 layers, fixed O(d²), not seq-len):  ~1 GB
+  #   Total:              ~16 GB  →  8 GB VRAM headroom on 3090
+  #
+  # --ctx-size: total token budget, split evenly across --parallel slots.
+  #   524288 / 4 = 131072 tokens per concurrent agent.
+  # --cache-type-k/v q8_0: INT8 KV (≈ vLLM's --kv-cache-dtype fp8), halves KV vs f16.
+  # -fa: flash attention (equivalent to vLLM's Paged Attention + flash kernels).
+  # -ot regex: offloads all ffn_*_exps tensors to CPU RAM (MoE expert offloading).
+  # --jinja: model's native Jinja chat template handles Qwen3 tool call format.
+  # --cache-reuse 256: prefix KV reuse (≈ vLLM's --enable-prefix-caching).
+  # --ubatch-size 512: chunked prefill (≈ vLLM's --enable-chunked-prefill).
+  # --kv-offload: allow KV cache overflow to system RAM if GPU KV fills up
+  #   (safety net for burst usage; with our VRAM math above, rarely needed).
+  # ------------------------------------------------------------
+  llama-qwen36:
+    profiles: [llama-qwen36]
+    container_name: llama-qwen36
+    build: ./llamacpp
+    ipc: host
+    ports:
+      - "8000:8000"
+    volumes:
+      - hf_cache:/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+    command:
+      - --model=/cache/gguf/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf
+      - -ngl=999                                         # all layers to GPU (experts will be sent back to CPU by -ot)
+      - '-ot=blk\.\d+\.ffn.*exps=CPU'                   # MoE expert tensors → CPU RAM (~18 GB freed from VRAM)
+      - --ctx-size=524288                                # total KV budget; 131072 tokens × 4 parallel slots
+      - --cache-type-k=q8_0                              # INT8 KV cache (≈ vLLM fp8), halves memory vs f16
+      - --cache-type-v=q8_0
+      - -fa                                              # flash attention
+      - --parallel=4                                     # 4 concurrent agent slots
+      - --batch-size=2048
+      - --ubatch-size=512                                # chunked prefill (≈ vLLM --enable-chunked-prefill)
+      - --cache-reuse=256                                # prefix KV reuse across same-prompt requests
+      - --kv-offload                                     # allow KV cache overflow to system RAM if GPU fills
+      - --jinja                                          # Qwen3 native tool call template (handles <tool_call> format)
+      - --port=8000
+      - --host=0.0.0.0
 
   # ------------------------------------------------------------
   # Devstral Small 2 24B AWQ  (SWE-bench ~53% | ~128K context | reliable)
