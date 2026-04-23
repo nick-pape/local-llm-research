@@ -151,21 +151,34 @@ services:
               capabilities: [gpu]
     restart: unless-stopped
     command:
-      - --model=/cache/gguf/Qwen_Qwen3.6-35B-A3B-Q4_K_M.gguf
-      - -ngl=999                                         # all layers to GPU (experts will be sent back to CPU by -ot)
-      - '-ot=blk\.\d+\.ffn.*exps=CPU'                   # MoE expert tensors → CPU RAM (~18 GB freed from VRAM)
-      - --ctx-size=524288                                # total KV budget; 131072 tokens × 4 parallel slots
-      - --cache-type-k=q8_0                              # INT8 KV cache (≈ vLLM fp8), halves memory vs f16
-      - --cache-type-v=q8_0
-      - -fa                                              # flash attention
-      - --parallel=4                                     # 4 concurrent agent slots
-      - --batch-size=2048
-      - --ubatch-size=512                                # chunked prefill (≈ vLLM --enable-chunked-prefill)
-      - --cache-reuse=256                                # prefix KV reuse across same-prompt requests
-      - --kv-offload                                     # allow KV cache overflow to system RAM if GPU fills
-      - --jinja                                          # Qwen3 native tool call template (handles <tool_call> format)
-      - --port=8000
-      - --host=0.0.0.0
+      - --model
+      - /cache/gguf/Qwen-Qwen3.6-35B-A3B-Q4-K-M.gguf
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                       # MoE expert tensors -> CPU RAM
+      - --ctx-size
+      - "524288"                                         # 131072 tokens x 4 parallel slots
+      - --cache-type-k
+      - q8_0                                             # INT8 KV (approx vLLM fp8)
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"                                             # explicit: avoids eating next arg
+      - --parallel
+      - "4"
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"                                            # chunked prefill
+      - --cache-reuse
+      - "256"                                            # prefix KV reuse
+      - --kv-offload                                     # KV overflow to system RAM
+      - --jinja                                          # Qwen3 native tool call template
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
 
   # ------------------------------------------------------------
   # Devstral Small 2 24B AWQ  (SWE-bench ~53% | ~128K context | reliable)
