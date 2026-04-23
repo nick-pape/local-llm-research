@@ -1,0 +1,133 @@
+# vLLM model configurations for RTX 3090
+#
+# Usage:
+#   docker compose --profile <model> up -d
+#   docker compose --profile <model> down
+#
+# Profiles: gpt-oss | nemotron | qwen36 | devstral
+# Only one model at a time (single GPU).
+#
+# Prerequisites:
+#   docker volume create hf_cache
+#   # Copy models in once: see README.md § HF cache volume
+
+name: vllm
+
+volumes:
+  hf_cache:
+    external: true
+
+x-vllm-common: &vllm-common
+  ipc: host
+  ports:
+    - "8000:8000"
+  volumes:
+    - hf_cache:/root/.cache/huggingface
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  restart: unless-stopped
+
+services:
+
+  # ------------------------------------------------------------
+  # GPT-OSS-20B  (SWE-bench 60.7% | ~130K context | fp8 → ~200K)
+  # ------------------------------------------------------------
+  gpt-oss:
+    <<: *vllm-common
+    profiles: [gpt-oss]
+    container_name: vllm-gpt-oss
+    image: vllm/vllm-openai:latest
+    command:
+      - --model=openai/gpt-oss-20b
+      - --max-model-len=131072
+      - --gpu-memory-utilization=0.85
+      - --kv-cache-dtype=fp8
+      - --enable-prefix-caching
+      - --enable-chunked-prefill
+      - --max-num-seqs=5
+      - --max-num-batched-tokens=16384
+      - --max-num-partial-prefills=1
+      - --enable-auto-tool-choice
+      - --tool-call-parser=openai
+      - --reasoning-parser=openai_gptoss
+      - '--override-generation-config={"max_new_tokens": 8192}'
+      - --served-model-name=gpt-oss
+
+  # ------------------------------------------------------------
+  # Nemotron-Cascade-2-30B-A3B AWQ  (SWE-bench 50.2% | 296K context)
+  # ------------------------------------------------------------
+  nemotron:
+    <<: *vllm-common
+    profiles: [nemotron]
+    container_name: vllm-nemotron
+    image: vllm/vllm-openai:latest
+    command:
+      - --model=stelterlab/Nemotron-Cascade-2-30B-A3B-AWQ
+      - --trust-remote-code
+      - --max-model-len=131072
+      - --gpu-memory-utilization=0.94
+      - --kv-cache-dtype=fp8
+      - --enable-prefix-caching
+      - --enable-chunked-prefill
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=nemotron_v3
+      - --mamba-ssm-cache-dtype=float16
+      - '--override-generation-config={"max_new_tokens": 8192}'
+      - '--compilation-config={"cudagraph_capture_sizes":[1,2,4]}'
+      - --served-model-name=nemotron-cascade
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B INT4  (SWE-bench 73.4% | 81K context | BEST CODING)
+  # Requires nightly image — DeltaNet/hybrid-MoE not in stable vLLM.
+  # --max-num-batched-tokens=4096: fixes Mamba block_size assertion.
+  # --limit-mm-per-prompt: disables vision encoder, reclaims VRAM for KV.
+  # ------------------------------------------------------------
+  qwen36:
+    <<: *vllm-common
+    profiles: [qwen36]
+    container_name: vllm-qwen36
+    image: vllm/vllm-openai:nightly
+    command:
+      - --model=Intel/Qwen3.6-35B-A3B-int4-AutoRound
+      - --trust-remote-code
+      - --max-model-len=81744
+      - --gpu-memory-utilization=0.94
+      - --kv-cache-dtype=fp8
+      - --enforce-eager
+      - --max-num-batched-tokens=4096
+      - '--limit-mm-per-prompt={"image": 0}'
+      - --enable-prefix-caching
+      - --enable-chunked-prefill
+      - --enable-auto-tool-choice
+      - --tool-call-parser=hermes
+      - --reasoning-parser=qwen3
+      - '--override-generation-config={"max_new_tokens": 8192}'
+      - --served-model-name=qwen36
+
+  # ------------------------------------------------------------
+  # Devstral Small 2 24B AWQ  (SWE-bench ~53% | ~128K context | reliable)
+  # ------------------------------------------------------------
+  devstral:
+    <<: *vllm-common
+    profiles: [devstral]
+    container_name: vllm-devstral
+    image: vllm/vllm-openai:latest
+    command:
+      - --model=btbtyler09/Devstral-Small-2507-AWQ
+      - --max-model-len=131072
+      - --gpu-memory-utilization=0.94
+      - --kv-cache-dtype=fp8
+      - --enable-prefix-caching
+      - --enable-chunked-prefill
+      - --max-num-seqs=5
+      - --max-num-batched-tokens=16384
+      - --enable-auto-tool-choice
+      - --tool-call-parser=mistral
+      - '--override-generation-config={"max_new_tokens": 8192}'
+      - --served-model-name=devstral

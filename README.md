@@ -2,15 +2,84 @@
 
 Working model configurations for vLLM on Windows (RTX 3090 24GB, Docker Desktop + WSL2).
 
+## Usage
+
+```bash
+# Start a model
+docker compose --profile qwen36 up -d
+
+# Switch models (stop current, start another)
+docker compose --profile qwen36 down
+docker compose --profile nemotron up -d
+
+# View logs
+docker compose --profile qwen36 logs -f
+```
+
+Profiles: `gpt-oss` | `nemotron` | `qwen36` | `devstral`
+
+### HF cache volume (one-time setup)
+
+Models live in a named Docker volume (`hf_cache`) on the Docker VHDX — native ext4, no WSL2 9P overhead.
+
+```bash
+# Create the volume
+docker volume create hf_cache
+
+# Copy models in (run once; takes ~30 min for 60GB over 9P)
+docker run --rm \
+  -v ~/.cache/huggingface:/src:ro \
+  -v hf_cache:/dst \
+  busybox sh -c "cp -a /src/. /dst/"
+```
+
+After that, delete `~/.cache/huggingface` on Windows to free C: space.
+
+---
+
 ## Quick reference
 
-| Model | KV cache | SWE-bench | Tool parser | Status |
+| Model | Profile | KV tokens | SWE-bench | Status |
 |---|---|---|---|---|
-| [Nemotron-Cascade-2-30B-A3B AWQ](#nemotron-cascade-2-30b-a3b-awq) | 296K (fp8) | 50.2% | qwen3_coder | ✅ Current (OpenHands) |
-| [GPT-OSS-20B MXFP4](#gpt-oss-20b-mxfp4) | ~200K (fp8 est) | 60.7% | openai | ✅ Ready |
-| [Devstral Small 2 24B AWQ](#devstral-small-2-24b-awq) | ~128K (fp8 est) | ~53% | mistral | ✅ Ready |
+| [Qwen3.6-35B-A3B AutoRound INT4](#qwen36-35b-a3b-autoround-int4) | `qwen36` | 81,744 (fp8) | 73.4% | ✅ Verified |
+| [GPT-OSS-20B MXFP4](#gpt-oss-20b-mxfp4) | `gpt-oss` | ~104K (fp8) | 60.7% | ✅ Verified |
+| [Nemotron-Cascade-2-30B-A3B AWQ](#nemotron-cascade-2-30b-a3b-awq) | `nemotron` | 295,936 (fp8) | 50.2% | ✅ Verified |
+| [Devstral Small 2 24B AWQ](#devstral-small-2-24b-awq) | `devstral` | ~128K (fp8 est) | ~53% | 🧪 Untested with fp8 |
 
 > **fp8 KV cache** (`--kv-cache-dtype fp8`) roughly doubles token capacity on Ampere — always use it.
+
+---
+
+## Qwen3.6-35B-A3B AutoRound INT4
+
+**Best for:** Agentic coding — best SWE-bench + Terminal-Bench on 3090. Strong reasoning + tool use.
+
+- Architecture: DeltaNet hybrid MoE, 35B total / 3B active, 256 experts — only ~10 layers are full attention
+- KV/token (FP8): ~10 layers × 2 KV heads × 256 dim × 2 × 1 byte ≈ **10 KB** → very context-efficient
+- Weights: 20.9 GiB (Intel AutoRound INT4, group_size=128)
+- SWE-bench Verified: 73.4%
+- Terminal-Bench 2.0: 51.5%
+- Claw-Eval: 68.7%
+- **Requires:** `vllm/vllm-openai:nightly` (April 23+) — not in stable vLLM
+
+> **VRAM math:** 24GB × 0.94 = 22.56GB usable. Weights ~20.9GB → ~1.66GB KV headroom.
+> With `--enforce-eager` (skips CUDA graphs, saves ~1GB): 10KB/token fp8 → **~120-165K context**.
+
+```bash
+docker compose --profile qwen36 up -d
+```
+
+**Measured KV cache:** 81,744 tokens ✅ (fp8, vision encoder disabled)
+
+**Tuning notes:**
+- `--enforce-eager` is critical — saves ~1GB CUDA graph overhead
+- `--max-num-batched-tokens=4096` fixes Mamba block_size assertion (DeltaNet requires block_size ≤ max_num_batched_tokens)
+- `--limit-mm-per-prompt={"image": 0}` disables vision encoder — reclaims ~0.06 GiB VRAM, necessary to hit 81K (without it vLLM caps at ~75K)
+- Requires `vllm/vllm-openai:nightly` (April 23+) — DeltaNet not in stable vLLM
+- Speculative decoding can be added: `--speculative-config '{"method":"qwen3_next_mtp","num_speculative_tokens":2}'`
+- If tool calls fail with `hermes`, try `--tool-call-parser qwen3_coder`
+
+**Proxy settings:** `MODEL_FAMILY='qwen3'` (generic passthrough), temp/top_p passthrough
 
 ---
 
@@ -26,26 +95,7 @@ Working model configurations for vLLM on Windows (RTX 3090 24GB, Docker Desktop 
 - Tool call format: XML `<tool_call>` (qwen3_coder parser handles it)
 
 ```bash
-docker run -d \
-  --name vllm-nemotron \
-  --gpus all --ipc host \
-  -p 8000:8000 \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
-  vllm/vllm-openai:latest \
-  --model stelterlab/Nemotron-Cascade-2-30B-A3B-AWQ \
-  --trust-remote-code \
-  --max-model-len 131072 \
-  --gpu-memory-utilization 0.94 \
-  --kv-cache-dtype fp8 \
-  --enable-prefix-caching \
-  --enable-chunked-prefill \
-  --enable-auto-tool-choice \
-  --tool-call-parser qwen3_coder \
-  --reasoning-parser nemotron_v3 \
-  --mamba-ssm-cache-dtype float16 \
-  '--override-generation-config={"max_new_tokens": 8192}' \
-  '--compilation-config={"cudagraph_capture_sizes":[1,2,4]}' \
-  --served-model-name nemotron-cascade
+docker compose --profile nemotron up -d
 ```
 
 **Measured KV cache:** 295,936 tokens ✅
@@ -73,26 +123,7 @@ docker run -d \
 - Requires special `openai_gptoss` reasoning parser
 
 ```bash
-docker run -d \
-  --name vllm-gpt-oss \
-  --runtime nvidia --gpus all --ipc=host \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
-  -p 8000:8000 \
-  vllm/vllm-openai:latest \
-  --model openai/gpt-oss-20b \
-  --max-model-len 131072 \
-  --gpu-memory-utilization 0.85 \
-  --kv-cache-dtype fp8 \
-  --enable-prefix-caching \
-  --enable-chunked-prefill \
-  --max-num-seqs 5 \
-  --max-num-batched-tokens 16384 \
-  --max-num-partial-prefills 1 \
-  --enable-auto-tool-choice \
-  --tool-call-parser openai \
-  --reasoning-parser openai_gptoss \
-  '--override-generation-config={"max_new_tokens": 8192}' \
-  --served-model-name gpt-oss
+docker compose --profile gpt-oss up -d
 ```
 
 > **Note:** `--kv-cache-dtype fp8` was not in the original working config — adding it should push context from ~130K to ~200K+. Test before relying on it.
@@ -118,24 +149,7 @@ docker run -d \
 - Leaked user GitHub PAT once in a public issue comment (model judgment concern)
 
 ```bash
-docker run -d \
-  --name vllm-devstral \
-  --runtime nvidia --gpus all --ipc=host \
-  -v ~/.cache/huggingface:/root/.cache/huggingface \
-  -p 8000:8000 \
-  vllm/vllm-openai:latest \
-  --model btbtyler09/Devstral-Small-2507-AWQ \
-  --max-model-len 131072 \
-  --gpu-memory-utilization 0.94 \
-  --kv-cache-dtype fp8 \
-  --enable-prefix-caching \
-  --enable-chunked-prefill \
-  --max-num-seqs 5 \
-  --max-num-batched-tokens 16384 \
-  --enable-auto-tool-choice \
-  --tool-call-parser mistral \
-  '--override-generation-config={"max_new_tokens": 8192}' \
-  --served-model-name devstral
+docker compose --profile devstral up -d
 ```
 
 > **Note:** `--kv-cache-dtype fp8` should push context from 68K → ~128K. Previously ran at 68K without it — test new context limit before relying on it.
