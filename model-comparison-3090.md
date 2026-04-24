@@ -677,18 +677,47 @@ The `unsloth/Qwen3.6-35B-A3B` repo is specifically set up for Unsloth's QLoRA tr
 
 ---
 
+### Alternative Quantizations to Evaluate
+
+#### APEX (Adaptive Precision for EXpert Models) — `mudler/Qwen3.6-35B-A3B-APEX-GGUF`
+
+**97k downloads, 78 likes.** From the LocalAI team. MoE-aware imatrix quantization: applies different precision per expert based on activation statistics, minimizing worst-case divergence rather than average divergence.
+
+Benchmarked vs our current UD-Q4_K_M on wikitext-2 perplexity + KL divergence:
+
+| Quant | Size | PPL ↓ | KL mean ↓ | KL **max** ↓ | HellaSwag |
+|---|---|---|---|---|---|
+| Q8_0 (reference) | 35 GB | 6.720 | 0.0059 | 9.72 | 82.5% |
+| **UD-Q4_K_M (current)** | **21 GB** | **6.736** | **0.0138** | **7.86** | **83.3%** |
+| APEX I-Quality | 22 GB | 6.735 | 0.0141 | **5.69** | 82.5% |
+| APEX I-Balanced | 24 GB | 6.727 | 0.0103 | **4.53** | 83.0% |
+
+**Key insight:** APEX I-Balanced achieves **KL max 4.53** — lower than even Q8_0 (9.72). The imatrix dramatically cuts worst-case token divergence. In practice this means fewer catastrophic mispredictions on rare/complex tokens — potentially fewer tool call corruption events.
+
+APEX I-Quality at 22 GB (+1 GB vs current) matches our PPL exactly but cuts KL max from 7.86 → 5.69. Worth testing as a drop-in swap. Both variants have GGUF available and include mmproj.
+
+---
+
 ### Fine-Tune Variants to Evaluate
 
-Trending community fine-tunes of Qwen3.6-35B-A3B worth testing once a GGUF is available:
+#### `hesamation/Qwen3.6-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled`
+**4.45k downloads, 60 likes.** SFT fine-tune on Claude Opus 4.6 chain-of-thought traces. Goal: preserve Qwen3.6's agentic coding base while nudging toward structured Opus-style reasoning and more stable long-form problem solving. MMLU-Pro improved +32.85pp on a small sample (70 questions) — treat as directional signal only. Text-only training run (vision encoder not touched). No GGUF yet — check back.
 
-| Model | Downloads | Notes |
-|---|---|---|
-| `hesamation/Qwen3.6-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled` | 4.45k | **Highest priority** — Claude Opus reasoning distilled in; may improve multi-step agentic tasks |
-| `huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated` | 2.79k | Reputable abliteration author; useful for uncensored creative/research tasks |
-| `FINAL-Bench/Darwin-36B-Opus` | 371 | Very new, Opus-influenced, high early likes |
-| `tvall43/Qwen3.6-35B-A3B-heretic` | 1.92k | Heretic-style fine-tune |
+**Priority:** High. If it improves reasoning depth without hurting tool calling, this is a direct win for agentic coding.
 
-Key question for any fine-tune: **does it preserve tool calling reliability?** Zero invalid tool calls is the baseline to beat.
+#### `HauhauCS/Qwen3.6-35B-A3B-Uncensored-HauhauCS-Aggressive`
+**389k downloads, 412 likes** — by far the most popular community variant. Full abliteration, 0/465 refusals tested. Available as Q4_K_M (21 GB) GGUF — drop-in swap for our current model. Includes its own mmproj. "Aggressive" = fully unlocked, no safety guardrails, may occasionally append short disclaimers from base training. Balanced variant coming.
+
+**Priority:** Low for agentic coding (refusals are rarely an issue for code tasks), but useful for research/creative tasks where the base model gets overly cautious.
+
+#### `huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated`
+**2.79k downloads, 35 likes.** Abliteration via `remove-refusals-with-transformers`. Only BF16 available (no GGUF from this repo; Ollama version exists). Cruder approach than HauhauCS — proof-of-concept rather than polished release.
+
+**Priority:** Low — HauhauCS is the better uncensored option with actual GGUF support.
+
+---
+
+**Key question for any fine-tune:** does it preserve tool calling reliability? Zero invalid tool calls is the baseline to beat.
 
 ---
 
