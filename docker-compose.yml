@@ -167,6 +167,8 @@ services:
     command:
       - --model
       - /cache/gguf/Qwen-Qwen3.6-35B-A3B-Q4-K-M.gguf
+      - --mmproj
+      - /cache/gguf/mmproj-F16.gguf                        # vision encoder (~858 MB VRAM)
       - -ngl
       - "999"
       - -ot

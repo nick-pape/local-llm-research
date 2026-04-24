@@ -110,6 +110,22 @@ Qwen3.6-35B-A3B achieves 19–25 tok/s because it has only **3B active params pe
 
 **Practical implication:** Don't bother testing GLM, MiniMax, or Qwen3-235B on this machine until migrated to native Linux with FATE working. The numbers will be disappointing for a different reason than quality.
 
+### SOTA Frontier Models — Hardware Feasibility (Apr 2026)
+
+Research verdict: **MiniMax-M2.7, Kimi-K2.6, GLM-5.1 are all infeasible** on 24 GB VRAM + 128 GB RAM. Not a performance question — a raw memory question.
+
+| Model | Architecture | Q4 total size | Expert RAM needed | VRAM needed | Verdict |
+|---|---|---|---|---|---|
+| MiniMax-M2.7 | Dense ~110B | ~114 GB | N/A (dense, all in VRAM/RAM) | >> 24 GB | ❌ Exceeds system RAM |
+| Kimi-K2.6 | MoE 1058B/A30B | ~529 GB | ~504 GB | ~25 GB | ❌ 4× over 128 GB RAM |
+| GLM-5.1 | MoE ~1400B/A40B | ~650 GB | ~600 GB | ~50 GB | ❌ 5× over RAM, 2× over VRAM |
+
+To run Kimi-K2.6 or GLM-5.1 with `-ot` expert offloading you'd need ~512 GB RAM minimum. That's a different class of machine.
+
+**Interesting distilled variants found:**
+- **`moonshotai/Kimi-Linear-48B-A3B-Instruct`** — dense distill of K2.6, 48B active. Q4_K_M ~24.5 GB (just over VRAM limit). IQ4_XS at ~18-20 GB would fit with headroom, leaving ~4-6 GB for KV. Worth watching for a community GGUF — 8-12 tok/s expected.
+- **`THUDM/GLM-4-9B`** — older dense 9B from THUDM/Zhipu, ~4.7 GB Q4. Fits trivially but not representative of GLM-5.1 quality — different generation entirely.
+
 ---
 
 ### Static Expert Pinning — `-ot` Layer Knob
