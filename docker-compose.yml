@@ -188,9 +188,9 @@ services:
   #
   # VRAM math (tuned for headroom):
   #   Non-expert weights:   ~4 GB
-  #   KV cache (q8_0, 2 slots × 262K, 10 attn layers):  ~5.4 GB
-  #   FATE pool:            ~4 GB  (5× the ~800 MB working set → near-zero churn)
-  #   Total:               ~14.7 GB  →  ~9.3 GB headroom on 3090
+  #   KV cache (q8_0, 3 slots × 262K, 10 attn layers):  ~3.75 GB
+  #   FATE pool:            ~5 GB  (6.25× the ~800 MB working set → near-zero churn)
+  #   Total:               ~16.7 GB  →  ~7.9 GB headroom on 3090
   #
   # Previous config (4 slots + 6 GB FATE) used 22.3 GB → only 2 GB free,
   # causing VRAM pressure that negated the cache benefit.
@@ -198,8 +198,8 @@ services:
   # --no-mmap: loads GGUF into malloc'd RAM (20 GB, user has 128 GB).
   #   Enables cudaHostRegister → direct async DMA, eliminates staging copy.
   #   Note: cudaHostRegister fails in WSL2/Docker; falls back to staging buffer.
-  # --fate-cache 4096: 4 GB GPU pool. ~5x the ~800 MB working set.
-  # --parallel 2: 2 × 262K = 524K total context. Enough for 2 concurrent agents.
+  # --fate-cache 5120: 5 GB GPU pool. ~6.25x the ~800 MB working set.
+  # --parallel 3: 3 × 262K = 786K total context. Up to 3 concurrent agents.
   # ------------------------------------------------------------
   llama-fate-qwen36:
     profiles: [llama-fate-qwen36]
@@ -228,9 +228,9 @@ services:
       - --no-mmap                                        # malloc instead of mmap -> enables pinned memory for FATE
       - --fate                                           # enable FATE expert caching
       - --fate-cache
-      - "4096"                                           # 4 GB GPU pool (~5x ~800 MB working set)
+      - "5120"                                           # 5 GB GPU pool (~6.25x ~800 MB working set)
       - --ctx-size
-      - "524288"                                         # 262144 tokens x 2 parallel slots
+      - "786432"                                         # 262144 tokens x 3 parallel slots
       - --cache-type-k
       - q8_0
       - --cache-type-v
@@ -238,7 +238,7 @@ services:
       - --flash-attn
       - "on"
       - --parallel
-      - "2"
+      - "3"
       - --batch-size
       - "2048"
       - --ubatch-size
