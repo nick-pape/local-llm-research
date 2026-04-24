@@ -170,7 +170,7 @@ services:
       - -ngl
       - "999"
       - -ot
-      - 'blk\.(1[6-9]|[2-3][0-9])\.ffn.*exps=CPU'        # pin layers 0-15 on GPU (~6.4 GB); offload 16-39
+      - 'blk\.\d+\.ffn.*exps=CPU'                        # N=0: all experts CPU (default); see comment above for N=8/16/24 knob
       - --ctx-size
       - "1048576"                                        # 262144 tokens x 4 parallel slots (model native max)
       - --cache-type-k

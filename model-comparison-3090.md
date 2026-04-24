@@ -125,17 +125,28 @@ Qwen3.6-35B-A3B achieves 19–25 tok/s because it has only **3B active params pe
 | 16 (layers 0–15) | ~6.4 GB | ~11.9 GB | ~12.1 GB | moderate |
 | 24 (layers 0–23) | ~9.6 GB | ~15.1 GB | ~8.9 GB | significant |
 
-**Benchmark results (Q4_K_M, synthetic, 4-concurrent):**
+**Benchmark results (Q4_K_M):**
 
-| Config | Single slot | 4-concurrent | VRAM idle |
+| Config | Single slot | Multi-agent (concurrent) | VRAM idle |
 |---|---|---|---|
-| N=0 (baseline) | ~20 tok/s | ~10 tok/s (est) | ~5.5 GB |
-| N=8 | 23.3 tok/s | 10.0 tok/s | 18.7 GB |
-| N=16 | TBD (testing) | TBD | 22.3 GB |
+| N=0 (baseline) | ~20 tok/s | ~10 tok/s | ~5.5 GB |
+| N=8 (synthetic) | 23.3 tok/s | 10.0 tok/s | 18.7 GB |
+| N=16 (real-world OpenCode) | **32–36 tok/s** | 8–16 tok/s | 22.3 GB |
 
-**Key insight:** The bigger win at N=0 isn't throughput — it's that **only ~10 GB total VRAM is consumed**, leaving room to run a model zoo on the same card. The 3090 becomes a multi-model server rather than a single-model machine. N=0 + 4×256K context + zero invalid tool calls is the sweet spot for agentic coding until FATE/HOBBIT on native Linux.
+**Real-world N=16 OpenCode session (multi-turn, subagent spawned):**
+- Single-slot sequential turns: **32–36 tok/s** generation consistently
+- 2-slot concurrent (subagent overlap): drops to **8–16 tok/s**
+- Prefill: **360–405 tok/s** — prefix cache `sim_best = 0.99x` means most turns only re-process a few hundred new tokens despite 50K+ total context
+- Long 2540-token generation: **32.19 tok/s** sustained — no degradation over time
+- N=16 at 22.3 GB VRAM is marginal for 4-agent workloads; fine for single-agent deep work
 
-**FATE vs static pinning:** Static pinning is blunt — all experts in pinned layers stay on GPU even if never used. FATE/HOBBIT is dynamic — only hot experts stay resident, cold ones get evicted. Dynamic caching gets you the throughput benefit of pinning *without* the VRAM tax, which is why it's the real target.
+**Recommended defaults:**
+- **Multi-agent (default): N=0** — only ~10 GB VRAM, 4×256K context headroom, model zoo coexistence possible
+- **Single-agent deep work: N=16** — 32-36 tok/s, noticeably snappier, acceptable VRAM if not running other models
+
+**Key insight:** The bigger win at N=0 isn't throughput — it's that **only ~10 GB total VRAM is consumed**, leaving ~14 GB free for KV cache across 4×256K slots and room to run a model zoo on the same card. N=0 + 4×256K + zero invalid tool calls is the sweet spot until FATE/HOBBIT on native Linux.
+
+**FATE/HOBBIT is the real fix.** Static pinning is blunt — all experts in pinned layers stay on GPU even if never used, and you pay the full VRAM cost regardless of which experts actually fire. FATE/HOBBIT is dynamic — only hot experts stay resident, cold ones get evicted. That delivers the throughput benefit of N=16 *at the VRAM cost of N=0*. Static pinning's value is as a **ceiling measurement**: N=16 giving 32–36 tok/s single-slot tells you roughly what FATE should deliver on native Linux once the `cudaHostRegister` blocker is gone.
 
 **`-ot` regex reference** (edit in `docker-compose.yml`):
 ```
