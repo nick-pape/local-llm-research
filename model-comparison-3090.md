@@ -24,7 +24,14 @@
 | **Tool calling** | ✅ Native llama.cpp server |
 | **Proxy** | port 8001 → 8000, injects sampling params + `enable_thinking` + `preserve_thinking` |
 
-**Why it works well:** DeltaNet recurrent layers are O(1) per token regardless of context length — only the 10 attention layers and the CPU-side MoE FFN are the bottleneck. CPU expert offloading amortizes the PCIe cost across batched tokens. **19–25 tok/s is not too shabby** for a 35B-class model with 262K context on a single consumer GPU. Best agentic coding model available that fits this hardware.
+**Why this model, specifically:** This is the only model tested that simultaneously achieves:
+1. **4 × 256K context** on 24 GB VRAM — only ~10 GB used for model weights (non-expert on GPU, experts in CPU RAM), leaving ~14 GB for KV cache across 4 slots
+2. **Reliable tool calling** — zero invalid tool calls observed in multi-agent agentic coding sessions
+3. **Top-tier coding quality** — SWE-bench 73.4%, competitive with much larger dense models
+
+Nemotron-Cascade and GPT-OSS-20B could also fit 4×256K, but both scored significantly lower on agentic coding and had tool calling reliability issues. Every other model that matches Qwen3.6's coding quality requires far more VRAM and can't fit long multi-agent contexts.
+
+**Why it works well:** DeltaNet recurrent layers are O(1) per token regardless of context length — only the 10 attention layers and the CPU-side MoE FFN are the bottleneck. CPU expert offloading amortizes the PCIe cost across batched tokens. **19–25 tok/s is not too shabby** for a 35B-class model with 262K context on a single consumer GPU.
 
 ### Proxy config (vllm-proxy.js)
 
@@ -74,9 +81,73 @@ Root cause — two independent bugs, both surfaced only on WSL2/Docker:
 
 **Retry on native Linux:** `cudaHostRegister` works on native Linux → FATE should deliver its promised speedup. Worth retesting after migration.
 
+**FATE is also the key unlock for bigger models** — see scaling analysis below.
+
 ---
 
-### Alternative Expert Cache Systems — Not Yet Tried
+### 📐 CPU-Offloaded MoE Scaling Limit
+
+This is the fundamental constraint governing all future larger-model experiments.
+
+For CPU-offloaded MoE, generation speed scales inversely with active parameter count:
+
+```
+tok/s ∝ PCIe_bandwidth / (active_experts × expert_size × num_layers)
+```
+
+Qwen3.6-35B-A3B achieves 19–25 tok/s because it has only **3B active params per token** (8+1 of 256 experts). Scaling up compounds the PCIe cost both from larger active param count AND larger per-expert tensors:
+
+| Model | Active params | Relative PCIe load | Est. tok/s single-slot | Est. tok/s multi-agent |
+|---|---|---|---|---|
+| Qwen3.6-35B-A3B Q4_K_M | 3B | 1× baseline | 19–25 | **19–25** ✅ |
+| ~70–80B MoE (A8B active) | 8B | ~2.7× | ~8 | ~3 |
+| Llama-4 Scout 109B-A17B | 17B | ~5.7× | ~4 | ~1 |
+| Qwen3-235B-A22B | 22B | ~7× | ~3 | unusable |
+
+**Larger models on this machine are bottlenecked by PCIe bandwidth, not GPU compute.** Adding VRAM or faster GPU wouldn't help — the expert weights are in RAM and must transit the PCIe bus on every token.
+
+**The unlock: FATE / HOBBIT on native Linux.** Once hot experts are cached in VRAM, PCIe is only hit on cache misses. At a 70%+ hit rate (plausible for real workloads with skewed expert activation), a 200B model could actually be *faster* than vanilla 35B offloading — you're doing VRAM reads instead of PCIe transfers for most experts. This is why HOBBIT's 9.93× claim is plausible: the baseline they're beating is exactly our current situation.
+
+**Practical implication:** Don't bother testing GLM, MiniMax, or Qwen3-235B on this machine until migrated to native Linux with FATE working. The numbers will be disappointing for a different reason than quality.
+
+---
+
+### Static Expert Pinning — `-ot` Layer Knob
+
+**What it is:** llama.cpp's `-ot` flag accepts a regex to route individual tensors to specific backends. By default all `ffn.*exps` tensors go to CPU. Restricting the regex to only match layers N+ keeps layers 0 through N-1 on GPU — a simple static expert cache.
+
+**VRAM / throughput tradeoff:** Each layer of expert weights is ~400 MB at Q4_K_M. This is a direct knob:
+
+| N (layers pinned) | Expert VRAM | Total model VRAM | KV headroom | Est. benefit |
+|---|---|---|---|---|
+| 0 (all CPU, default) | 0 GB | ~5.5 GB | ~18.5 GB | baseline |
+| 8 (layers 0–7) | ~3.2 GB | ~8.7 GB | ~15.3 GB | modest |
+| 16 (layers 0–15) | ~6.4 GB | ~11.9 GB | ~12.1 GB | moderate |
+| 24 (layers 0–23) | ~9.6 GB | ~15.1 GB | ~8.9 GB | significant |
+
+**Benchmark results (Q4_K_M, synthetic, 4-concurrent):**
+
+| Config | Single slot | 4-concurrent | VRAM idle |
+|---|---|---|---|
+| N=0 (baseline) | ~20 tok/s | ~10 tok/s (est) | ~5.5 GB |
+| N=8 | 23.3 tok/s | 10.0 tok/s | 18.7 GB |
+| N=16 | TBD (testing) | TBD | 22.3 GB |
+
+**Key insight:** The bigger win at N=0 isn't throughput — it's that **only ~10 GB total VRAM is consumed**, leaving room to run a model zoo on the same card. The 3090 becomes a multi-model server rather than a single-model machine. N=0 + 4×256K context + zero invalid tool calls is the sweet spot for agentic coding until FATE/HOBBIT on native Linux.
+
+**FATE vs static pinning:** Static pinning is blunt — all experts in pinned layers stay on GPU even if never used. FATE/HOBBIT is dynamic — only hot experts stay resident, cold ones get evicted. Dynamic caching gets you the throughput benefit of pinning *without* the VRAM tax, which is why it's the real target.
+
+**`-ot` regex reference** (edit in `docker-compose.yml`):
+```
+N= 0  blk\.\d+\.ffn.*exps=CPU             # all CPU (default, max KV headroom)
+N= 8  blk\.([89]|[1-3][0-9])\.ffn.*exps=CPU
+N=16  blk\.(1[6-9]|[2-3][0-9])\.ffn.*exps=CPU
+N=24  blk\.(2[4-9]|3[0-9])\.ffn.*exps=CPU
+```
+
+---
+
+
 
 #### HOBBIT (Tang et al., arXiv:2411.01433)
 
