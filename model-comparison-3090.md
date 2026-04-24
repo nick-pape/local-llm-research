@@ -658,11 +658,18 @@ SWE-bench %
 
 Qwen3.6-35B-A3B is a **VLM** (Type: "Causal Language Model with Vision Encoder"). The vision encoder is available as a separate GGUF file in the unsloth repo and loads alongside the LLM via llama.cpp's `--mmproj` flag.
 
-- **File:** `mmproj-F16.gguf` — **899 MB** (F16 precision)
-- **VRAM hit:** ~900 MB — negligible at N=0 (18+ GB free)
+- **File:** `mmproj-F16.gguf` — **858 MB** (F16 precision, on `hf_cache` volume)
+- **VRAM hit:** +1,070 MB at runtime (~200 MB runtime buffers over file size) → 16.1 GB total at N=0, 8.2 GB free
+- **Encode latency:** ~554 ms per image (CUDA0 backend, 334 tensors)
 - **Use case:** Playwright screenshot understanding in agentic coding, UI bug analysis, diagram reading
-- **Status:** Not yet downloaded/tested. Download: `curl -L https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf`
-- **llama.cpp flag:** add `--mmproj /cache/gguf/mmproj-F16.gguf` to the docker-compose command
+- **Status:** ✅ Downloaded and tested. Already loaded in docker-compose via `--mmproj /cache/gguf/mmproj-F16.gguf`
+- **llama.cpp flag:** `--mmproj /cache/gguf/mmproj-F16.gguf` (already in docker-compose)
+
+**Test results (2026-04-24):**
+- ✅ Correctly identified a red 1×1 pixel
+- ✅ Correctly described a real photo: OCR'd squeeze pouch label, identified tater tots, sippy cup, chair style, background details
+- 🔑 **`enable_thinking` quirk:** model burns ~100+ tokens on a think block before the visual answer — set `max_tokens ≥ 1000` on vision requests or the response will be truncated/empty
+- ⚠️ **Proxy note:** tested on port 8000 directly; proxy on 8001 image content-type passthrough not yet verified
 
 ---
 
