@@ -186,16 +186,20 @@ services:
   # FATE = GPU-resident expert cache with cross-layer + temporal prefetch.
   # Pool must exceed the per-token working set to avoid inter-token churn.
   #
-  # VRAM math:
-  #   Non-expert weights:  ~4 GB
-  #   KV cache (q8_0, 4 slots × 262K, 10 attn layers): ~13 GB
-  #   FATE pool:            ~6 GB  (>> ~600 MB working set → near-zero churn)
-  #   Total:               ~23 GB  →  ~1 GB headroom on 3090
+  # VRAM math (tuned for headroom):
+  #   Non-expert weights:   ~4 GB
+  #   KV cache (q8_0, 2 slots × 262K, 10 attn layers):  ~5.4 GB
+  #   FATE pool:            ~4 GB  (5× the ~800 MB working set → near-zero churn)
+  #   Total:               ~14.7 GB  →  ~9.3 GB headroom on 3090
+  #
+  # Previous config (4 slots + 6 GB FATE) used 22.3 GB → only 2 GB free,
+  # causing VRAM pressure that negated the cache benefit.
   #
   # --no-mmap: loads GGUF into malloc'd RAM (20 GB, user has 128 GB).
   #   Enables cudaHostRegister → direct async DMA, eliminates staging copy.
-  #   Without this FATE is bottlenecked at 10 GB/s staging memcpy.
-  # --fate-cache 6144: 6 GB GPU pool. ~14x the estimated working set.
+  #   Note: cudaHostRegister fails in WSL2/Docker; falls back to staging buffer.
+  # --fate-cache 4096: 4 GB GPU pool. ~5x the ~800 MB working set.
+  # --parallel 2: 2 × 262K = 524K total context. Enough for 2 concurrent agents.
   # ------------------------------------------------------------
   llama-fate-qwen36:
     profiles: [llama-fate-qwen36]
@@ -224,9 +228,9 @@ services:
       - --no-mmap                                        # malloc instead of mmap -> enables pinned memory for FATE
       - --fate                                           # enable FATE expert caching
       - --fate-cache
-      - "6144"                                           # 6 GB GPU pool >> ~600 MB working set
+      - "4096"                                           # 4 GB GPU pool (~5x ~800 MB working set)
       - --ctx-size
-      - "1048576"                                        # 262144 tokens x 4 parallel slots
+      - "524288"                                         # 262144 tokens x 2 parallel slots
       - --cache-type-k
       - q8_0
       - --cache-type-v
@@ -234,7 +238,7 @@ services:
       - --flash-attn
       - "on"
       - --parallel
-      - "4"
+      - "2"
       - --batch-size
       - "2048"
       - --ubatch-size
