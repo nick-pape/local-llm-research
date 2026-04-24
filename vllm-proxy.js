@@ -4,10 +4,15 @@ const http = require('http');
 const VLLM_HOST = '127.0.0.1';
 const PROXY_PORT = 8001;
 const MAX_TOKENS_CAP = 8192;
-const DEFAULT_TEMPERATURE = 0.7;
-const DEFAULT_TOP_P = 0.95;
 const MAX_RETRIES = 2;
 const RETRY_DELAY_MS = 500;
+
+// Qwen3.6 recommended sampling profiles (from model card)
+//   CODING  — thinking mode, precise coding tasks (WebDev, agentic): temp=0.6, top_p=0.95, top_k=20, presence_penalty=0.0
+//   GENERAL — thinking mode, general tasks:                           temp=1.0, top_p=0.95, top_k=20, presence_penalty=1.5
+//   INSTRUCT— non-thinking / instruct mode:                          temp=0.7, top_p=0.80, top_k=20, presence_penalty=1.5
+// We use CODING as the default since our primary use case is agentic coding via OpenCode.
+const QWEN3_DEFAULTS = { temperature: 0.6, top_p: 0.95, top_k: 20, presence_penalty: 0.0 };
 
 // Backend routing: model name → port (for models on non-default ports)
 const BACKENDS = {};
@@ -52,22 +57,24 @@ function rewriteBody(bodyStr) {
       console.log(`[proxy] Capping max_tokens: ${json.max_tokens} -> ${MAX_TOKENS_CAP}`);
       json.max_tokens = MAX_TOKENS_CAP;
     }
-    // Force recommended temperature/top_p if not set
-    if (json.temperature === undefined || json.temperature === null) {
-      json.temperature = DEFAULT_TEMPERATURE;
-    }
-    if (json.top_p === undefined || json.top_p === null) {
-      json.top_p = DEFAULT_TOP_P;
-    }
     const modelFamily = getModelFamily(json.model);
     // Inject reasoning level into system prompt (GPT-OSS/Harmony only)
     if (modelFamily === 'gpt-oss' && json.messages) {
       json.messages = injectReasoning(json.messages, 'high');
     }
+    // Qwen3 sampling defaults: apply CODING profile when client hasn't set params
+    if (modelFamily === 'qwen3') {
+      if (json.temperature === undefined || json.temperature === null) json.temperature = QWEN3_DEFAULTS.temperature;
+      if (json.top_p === undefined || json.top_p === null) json.top_p = QWEN3_DEFAULTS.top_p;
+      if (json.top_k === undefined || json.top_k === null) json.top_k = QWEN3_DEFAULTS.top_k;
+      if (json.presence_penalty === undefined || json.presence_penalty === null) json.presence_penalty = QWEN3_DEFAULTS.presence_penalty;
+    }
     // Qwen3 thinking: llama.cpp uses enable_thinking, vLLM uses thinking_budget
+    // preserve_thinking=true keeps <think> blocks from prior turns in context,
+    // reducing redundant reasoning and improving KV cache utilization in agentic sessions.
     if (modelFamily === 'qwen3' && json.chat_template_kwargs === undefined) {
       if (LLAMACPP_MODELS.has(json.model)) {
-        json.chat_template_kwargs = { enable_thinking: true };
+        json.chat_template_kwargs = { enable_thinking: true, preserve_thinking: true };
       } else {
         json.chat_template_kwargs = { thinking_budget: 512 };
       }
