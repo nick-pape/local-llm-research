@@ -206,6 +206,12 @@ N=9–11 are excluded from regression: the synthetic benchmark doesn't stress KV
 2. 6.2 GB VRAM free keeps all 4×262K KV slots fully GPU-resident
 3. FATE/HOBBIT on native Linux will close the speed gap without VRAM cost
 
+**KV budget note:** `--ctx-size 1048576` is intentionally 4 × 262,144. This covers both usage modes with the same 10.9 GB KV allocation:
+- **Multi-agent:** 4 slots × 262K = each agent gets the model's full native context
+- **Single-agent extended:** 1 slot × 1M = full RoPE-extended context (model supports up to 1M via RoPE scaling)
+
+The sweep data is valid for both cases — worst-case KV pressure is identical whether one agent fills the 1M budget or four agents each fill 262K.
+
 ---
 
 
