@@ -17,8 +17,8 @@
 | **Model** | Qwen/Qwen3.6-35B-A3B-Instruct Q4_K_M (GGUF, ~20 GB) |
 | **Architecture** | Hybrid DeltaNet MoE: 84 DeltaNet layers + 10 full-attention layers, 256 experts, 8+1 active |
 | **Context** | 262K tokens (4 parallel slots, ~65K each in practice; or 1–2 slots at 1M with YaRN) |
-| **KV cache** | Only 10 attention layers have KV → q8_0 quantized, very small per-slot cost |
-| **GPU** | Expert activations on GPU (~7.5 GiB); expert weights CPU-offloaded (20 GB in RAM) |
+| **KV cache** | Only 10 attention layers have KV → q8_0 quantized, on VRAM (~20 GB headroom); spills to system RAM via `--kv-offload` only at extreme contexts |
+| **GPU** | Non-expert weights ~4 GiB on GPU; expert weights CPU-offloaded (~16 GB in RAM) |
 | **Generation speed** | **~19–25 tok/s** generation, 4 concurrent slots |
 | **SWE-bench** | **73.4%** (official, internal scaffold) |
 | **Tool calling** | ✅ Native llama.cpp server |
@@ -177,34 +177,74 @@ All three are sound techniques for their intended targets. None is compatible wi
 
 Source: `unsloth/Qwen3.6-35B-A3B-GGUF`
 
-| Quant | File size | GPU (non-expert, estimated) | CPU expert RAM | VRAM for KV (4 slots) | Max ctx (4 slots) | Speed est |
+| Quant | File size | GPU non-expert weights | CPU expert RAM | VRAM KV headroom | Single-slot | Multi-agent (4 slots) |
 |---|---|---|---|---|---|---|
-| **Q4_K_M** (current) | 19.9 GB | ~4 GB | ~16 GB | ~13 GB | **262K** ✅ | **19–25 tok/s** |
-| **Q8_0** | 36.9 GB | ~8 GB | ~29 GB | ~9 GB | **~131K** ✅ | **~10–13 tok/s** est |
-| **MXFP4_MOE** | 21.7 GB | ~4–5 GB | ~17 GB | ~12–13 GB | **~200K** est | similar to Q4 |
+| **Q4_K_M** ✅ current | 19.9 GB | ~4 GB | ~16 GB | **~20 GB** | 19–25 tok/s | **19–25 tok/s** |
+| **Q8_0** ❌ rejected | 36.9 GB | ~8 GB | ~29 GB | **~16 GB** | 14 tok/s | **~5 tok/s** |
+| **MXFP4_MOE** 🧪 pending | 21.7 GB | ~4–5 GB | ~17 GB | **~19 GB** | TBD | TBD |
 
-**Speed penalty for Q8:** Expert weights are 2× larger → 2× PCIe H2D load per expert → tokens/sec roughly halved. With CPU expert offload, throughput is proportional to expert load bandwidth.
+**KV cache behavior:** `--kv-offload` is a safety valve — KV lives on VRAM and only spills to system RAM if VRAM fills. At typical session lengths (4 slots × 50–100K tokens ≈ 4–8 GB KV), all quants keep KV fully on VRAM. Q8 has 4 GB less headroom but is otherwise identical.
 
-**MXFP4_MOE** (unsloth dynamic quant, 21.7 GB): Uses higher precision for sensitive layers, lower elsewhere. Similar VRAM profile to Q4_K_M but potentially better quality. Worth considering as an intermediate option.
+### Q8_0 Experiment Result — ❌ REJECTED
 
-**Published quality benchmarks (Qwen3.6-35B-A3B, from community perplexity tests):**
-- Q8_0 vs Q4_K_M: typically ~0.1–0.3 ppl difference — marginal for coding tasks
-- Q4_K_M is already well above the threshold where quantization noise affects code reasoning
-- For a 35B-class model, Q4_K_M quality degradation vs BF16 is <2% on most coding benchmarks
+**Single-slot synthetic:** 14.2 tok/s — acceptable but misleading.
 
-### Q8_0 Experiment Result — ⏳ In Progress
+**Multi-agent real-world (4 concurrent OpenCode slots):** **~5 tok/s — ~75% slower than Q4_K_M.**
 
-Downloading `Qwen3.6-35B-A3B-Q8_0.gguf` (36.9 GB from unsloth). Plan:
-1. Swap container to Q8_0 GGUF with `--ctx-size 131072` (to compensate for larger non-expert GPU footprint)
-2. Measure VRAM with `nvidia-smi`
-3. Benchmark tok/s with same prompt as Q4_K_M baseline
-4. Decide: is quality improvement worth 2× speed penalty + halved context?
+Root cause: PCIe bandwidth is the bottleneck for CPU-offloaded expert loading. Q8 experts are 2× larger than Q4. With 4 agents generating simultaneously, all 4 slots compete for the same PCIe bus loading experts that are twice as heavy → effective throughput collapses to ~5 tok/s per slot. The degradation compounds under concurrency in a way the single-slot benchmark completely hides.
 
-> **Anticipated recommendation:** Q4_K_M stays as production config. Q8_0's 2× speed penalty and halved context are hard to justify for marginal quality gain. MXFP4_MOE (21.7 GB) is worth a future test as a middle ground.
+Multi-slot prefill degradation also observed in logs:
+- Slot prefill alone: 148 tok/s
+- Slot prefill + 1 concurrent: 70 tok/s  
+- Slot prefill + 2 concurrent: 43 tok/s
+
+**Verdict:** Q8_0 is unusable for multi-agent workloads on this setup. Q4_K_M stays. The marginal quality improvement (~0.1–0.3 ppl) doesn't come close to justifying a 75% throughput penalty.
+
+### MXFP4_MOE — 🧪 Pending
+
+Downloading (`unsloth/Qwen3.6-35B-A3B-GGUF`, 21.7 GB). Similar VRAM profile to Q4_K_M (dynamic quant uses higher precision for sensitive layers). If expert weights stay similar size to Q4_K_M, PCIe bandwidth cost should be comparable → no throughput penalty. Quality may be better due to imatrix calibration. Test pending.
 
 ---
 
-## ⚡ Previous vLLM Deployment: GPT-OSS-20B (MXFP4) — ✅ SUCCESS
+## 🗄️ Prompt Cache & KV Persistence (llama.cpp)
+
+### In-session prompt cache (PR #16391) — ✅ Already working
+
+llama.cpp server automatically caches full slot state (KV + DeltaNet recurrent state) in RAM across requests within the same server process:
+
+```
+srv    load_model: prompt cache is enabled, size limit: 8192 MiB
+srv   prompt_save:  - saving prompt with length 19369, total state size = 264.155 MiB
+srv        update:  - cache state: 2 prompts, 1029.984 MiB
+```
+
+The OpenCode system prompt (~19K tokens) is saved as a ~264 MiB state blob after the first request. Subsequent sessions on the same slot that share the same prefix skip re-prefill. **This runs by default with no config changes needed.**
+
+Disable with `--cache-ram 0` if RAM is tight.
+
+### Cross-restart persistence (`--slot-save-path`) — ⚠️ Limited by DeltaNet
+
+llama.cpp supports saving slot state to disk and restoring on cold start:
+```bash
+--slot-save-path /cache/slots   # adds save/restore API endpoints
+```
+Explicit REST API:
+- `POST /slots/{id}?action=save` + `{"filename": "opencode_sys.bin"}` → saves ~264 MiB to disk
+- `POST /slots/{id}?action=restore` + `{"filename": "opencode_sys.bin"}` → restores on startup
+
+**DeltaNet caveat:** The hybrid recurrent architecture forces full prompt re-processing when a slot is restored to a different sequence context (`forcing full prompt re-processing due to lack of cache data`). Cross-slot prefix sharing is entirely disabled (`cache_reuse is not supported by this context`). This means `--slot-save-path` may still require re-prefill in practice for Qwen3.6. Worth testing but not guaranteed to save prefill time.
+
+Would be highly effective on a pure-attention model. On native Linux with FATE working, prefix caching would be a much bigger win.
+
+### `--cache-reuse` — silently disabled for Qwen3.6
+
+The `--cache-reuse 256` flag in our docker-compose is doing nothing:
+```
+srv    load_model: cache_reuse is not supported by this context, it will be disabled
+```
+DeltaNet recurrent state can't be partially reused between different sequences. **Removed from config** to avoid confusion.
+
+---
 
 **Deployed and working** as of 2026-04-22. Replaced Qwen3-Coder-30B-A3B AWQ (which replaced Devstral).
 

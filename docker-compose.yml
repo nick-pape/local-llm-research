@@ -4,7 +4,7 @@
 #   docker compose --profile <model> up -d
 #   docker compose --profile <model> down
 #
-# Profiles: gpt-oss | nemotron | qwen36 | devstral | llama-qwen36 | llama-fate-qwen36
+# Profiles: gpt-oss | nemotron | qwen36 | devstral | llama-qwen36 | llama-qwen36-spec | llama-fate-qwen36
 # Only one model at a time (single GPU).
 #
 # Prerequisites:
@@ -128,7 +128,8 @@ services:
   # -fa: flash attention (equivalent to vLLM's Paged Attention + flash kernels).
   # -ot regex: offloads all ffn_*_exps tensors to CPU RAM (MoE expert offloading).
   # --jinja: model's native Jinja chat template handles Qwen3 tool call format.
-  # --cache-reuse 256: prefix KV reuse (≈ vLLM's --enable-prefix-caching).
+  # NOTE: --cache-reuse is NOT supported by Qwen3.6's DeltaNet hybrid architecture
+  #   (silently disabled at runtime). Removed from config to avoid confusion.
   # --ubatch-size 512: chunked prefill (≈ vLLM's --enable-chunked-prefill).
   # --kv-offload: allow KV cache overflow to system RAM if GPU KV fills up
   #   (safety net for burst usage; with our VRAM math above, rarely needed).
@@ -171,10 +172,102 @@ services:
       - "2048"
       - --ubatch-size
       - "512"                                            # chunked prefill
-      - --cache-reuse
-      - "256"                                            # prefix KV reuse
       - --kv-offload                                     # KV overflow to system RAM
       - --jinja                                          # Qwen3 native tool call template
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B Q4_K_M + speculative decoding  (llama.cpp)
+  #
+  # Draft model: Qwen3-1.7B Q4_K_M — same tokenizer family, fully on GPU.
+  # Main model expert offloading identical to llama-qwen36 above.
+  #
+  # How it helps with CPU-offloaded MoE:
+  #   Single-token eval loads each expert once per token (expensive PCIe H2D).
+  #   Batched verify (--draft 5) loads each expert ONCE for 5 tokens →
+  #   amortizes PCIe H2D cost across 5 tokens per batch.
+  #   Expected: ~1.5-2.5× throughput depending on acceptance rate.
+  #
+  # Draft correctness: output is ALWAYS main model quality. Draft only proposes
+  #   candidates — rejected tokens are replaced by the main model's correct token.
+  #   Draft quality only affects acceptance rate (speed), not output correctness.
+  #   So draft KV can be aggressively quantized (q4_0) without quality loss.
+  #
+  # VRAM math (--parallel 1, single 262K slot):
+  #   Main non-expert weights:                ~4.0 GB
+  #   Main KV (10 attn layers, 262K, q8_0):   ~3.3 GB
+  #   DeltaNet recurrent states:              ~0.3 GB
+  #   Draft weights (Qwen3-1.7B Q4_K_M):     ~1.0 GB
+  #   Draft KV (28 layers, 262K, q4_0):      ~3.5 GB
+  #   Total:                                 ~12.1 GB → ~12 GB headroom on 3090
+  #
+  # --parallel 1: spec decoding is single-request optimised; benefit drops with
+  #   concurrency since draft/verify cycles can't overlap across slots. Use
+  #   llama-qwen36 (4 slots) when running multiple concurrent agents instead.
+  # --ctx-size-draft 262144: explicit — default 0 ("loaded from model") gives
+  #   Qwen3-1.7B's native 32K, truncating long contexts. Must match main slot.
+  # --cache-type-k/v-draft q4_0: half the bits of q8_0; precision loss only
+  #   lowers acceptance rate marginally, never affects final output.
+  # Qwen3.6 DeltaNet recurrent layers: llama.cpp uses checkpoint-based rejection
+  #   rollback — slightly more overhead than pure attention per reject.
+  # ------------------------------------------------------------
+  llama-qwen36-spec:
+    profiles: [llama-qwen36-spec]
+    container_name: llama-qwen36-spec
+    build: ./llamacpp
+    ipc: host
+    ports:
+      - "8000:8000"
+    volumes:
+      - hf_cache:/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+    command:
+      - --model
+      - /cache/gguf/Qwen-Qwen3.6-35B-A3B-Q4-K-M.gguf
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                       # MoE expert tensors -> CPU RAM
+      - --model-draft
+      - /cache/gguf/Qwen3-1.7B-Q4_K_M.gguf              # Qwen3-1.7B Q4_K_M, same tokenizer family
+      - -ngld
+      - "999"                                            # all draft layers on GPU (~1 GB weights)
+      - --ctx-size-draft
+      - "262144"                                         # explicit: match main slot (avoid 32K native truncation)
+      - --cache-type-k-draft
+      - q4_0                                             # draft KV precision only affects acceptance rate
+      - --cache-type-v-draft
+      - q4_0
+      - --draft
+      - "5"                                              # speculate 5 tokens per verify step
+      - --draft-p-min
+      - "0.6"                                            # lower than default 0.75 for more tries
+      - --ctx-size
+      - "262144"                                         # single 262K slot (parallel=1)
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"
+      - --parallel
+      - "1"                                              # single slot — spec decoding doesn't scale across slots
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"
+      - --kv-offload
+      - --jinja
       - --port
       - "8000"
       - --host
