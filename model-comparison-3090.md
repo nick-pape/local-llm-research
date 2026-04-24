@@ -1,14 +1,210 @@
 # Local LLM Model Comparison — RTX 3090 (24GB VRAM)
 
 > **Goal:** Best agentic coding model with 100K+ max sequence length, 2-4 concurrent agents  
-> **Hardware:** RTX 3090 (24GB, SM 8.6 Ampere), 64GB WSL RAM  
-> **Runtime:** vLLM in Docker, FP8 KV cache  
+> **Hardware:** RTX 3090 (24GB, SM 8.6 Ampere), 128GB RAM, Windows + Docker Desktop + WSL2  
+> **Runtime:** llama.cpp in Docker (current); vLLM explored and documented below  
 > **Generated:** 2026-04-21  
-> **Last updated:** 2026-04-22 — GPT-OSS-20B deployed and marked SUCCESS ✅
+> **Last updated:** 2026-04-24 — Config locked; model card experiments completed
 
 ---
 
-## ⚡ Current Deployment: GPT-OSS-20B (MXFP4) — ✅ SUCCESS
+## ⚡ Current Deployment: Qwen3.6-35B-A3B Q4_K_M (llama.cpp) — ✅ LOCKED
+
+**Profile:** `llama-qwen36` in `docker-compose.yml`. Replaced GPT-OSS-20B after switching from vLLM.
+
+| | |
+|---|---|
+| **Model** | Qwen/Qwen3.6-35B-A3B-Instruct Q4_K_M (GGUF, ~20 GB) |
+| **Architecture** | Hybrid DeltaNet MoE: 84 DeltaNet layers + 10 full-attention layers, 256 experts, 8+1 active |
+| **Context** | 262K tokens (4 parallel slots, ~65K each in practice; or 1–2 slots at 1M with YaRN) |
+| **KV cache** | Only 10 attention layers have KV → q8_0 quantized, very small per-slot cost |
+| **GPU** | Expert activations on GPU (~7.5 GiB); expert weights CPU-offloaded (20 GB in RAM) |
+| **Generation speed** | **~19–25 tok/s** generation, 4 concurrent slots |
+| **SWE-bench** | **73.4%** (official, internal scaffold) |
+| **Tool calling** | ✅ Native llama.cpp server |
+| **Proxy** | port 8001 → 8000, injects sampling params + `enable_thinking` + `preserve_thinking` |
+
+**Why it works well:** DeltaNet recurrent layers are O(1) per token regardless of context length — only the 10 attention layers and the CPU-side MoE FFN are the bottleneck. CPU expert offloading amortizes the PCIe cost across batched tokens. **19–25 tok/s is not too shabby** for a 35B-class model with 262K context on a single consumer GPU. Best agentic coding model available that fits this hardware.
+
+### Proxy config (vllm-proxy.js)
+
+Three Qwen3.6 sampling profiles per model card. **CODING** applied as default:
+
+| Profile | temp | top_p | top_k | presence_penalty | Use case |
+|---|---|---|---|---|---|
+| **CODING** ✅ default | 0.6 | 0.95 | 20 | 0.0 | Agentic coding, WebDev, precise tasks |
+| GENERAL | 1.0 | 0.95 | 20 | 1.5 | General thinking tasks |
+| INSTRUCT | 0.7 | 0.80 | 20 | 1.5 | Non-thinking / instruct mode |
+
+`chat_template_kwargs` injected for llama.cpp: `{ enable_thinking: true, preserve_thinking: true }`
+
+**`preserve_thinking`:** Keeps `<think>` blocks from prior turns in conversation context. The model was specifically trained to leverage this for multi-turn agent sessions — reduces redundant re-reasoning across steps and improves KV cache prefix reuse. Enabled globally for all llama.cpp qwen3 requests.
+
+---
+
+## 🧪 Acceleration Experiments
+
+### FATE — GPU Expert Caching
+
+**What it is:** [ongunm/llama-moe-cache](https://github.com/ongunm/llama-moe-cache) fork of llama.cpp. Caches expert tensors in a GPU VRAM pool, eliminating PCIe H2D loads for cached hits.
+
+**Expected win:** Expert caching should turn PCIe-bound tokens into pure GPU compute → potential 3-5× throughput improvement.
+
+**Results: 3–5 tok/s (4-5× SLOWER than vanilla 19 tok/s). Unusable.**
+
+Root cause — two independent bugs, both surfaced only on WSL2/Docker:
+
+**Bug 1 — Staging buffer race → garbage output (correctness)**
+- `fate_system::on_expert_copy()` reuses a single `prefetch.staging` pinned buffer across multiple `cudaMemcpyAsync` calls
+- CPU `memcpy(staging, expertN)` overwrites the buffer before the GPU finishes reading it for expertN-1
+- All pool slots end up with the last expert's weights → cache hits serve wrong weights → `?????` output
+- Only triggers on WSL2: `cudaHostRegister` fails there, activating the staging fallback; native Linux uses direct pinned copies and the race doesn't occur
+- **Fix:** remove the staging branch, always call `fate_prefetch_h2d(stream, dst, src_non_pinned, n)` directly — patch applied in `llamacpp-fate/patch-fate.py`, applied at Docker build time
+
+**Bug 2 — `cudaHostRegister` failure → performance regression (unfixable on WSL2)**
+- Without pinnable host pages, every H2D expert copy is synchronous (blocking CPU thread)
+- 960 serialized PCIe copies per token (40 layers × 8 experts × 3 tensors) completely stalls the pipeline
+- Pool hit rate is irrelevant — fill and prefetch copies are the bottleneck regardless
+- **Root cause:** WSL2's virtual memory model prevents `cudaHostRegister` from pinning arbitrary host pages. Not fixable without native Linux.
+- Mitigation options (if running on native Linux): (a) N staging buffers, one per expert in the loop; (b) detect WSL2 at init and disable prefetch
+
+**Conclusion:** FATE correctness is fixed (patch exists). FATE performance on WSL2 is a hard blocker — independent of the correctness fix. Vanilla llama.cpp wins on this machine.
+
+**GitHub issues filed on ongunm/llama-moe-cache:** [Bug 1 (correctness)](https://github.com/ongunm/llama-moe-cache/issues/1#issuecomment-4313401928) · [Bug 2 (WSL2 perf)](https://github.com/ongunm/llama-moe-cache/issues/2)
+
+**Retry on native Linux:** `cudaHostRegister` works on native Linux → FATE should deliver its promised speedup. Worth retesting after migration.
+
+---
+
+### Alternative Expert Cache Systems — Not Yet Tried
+
+#### HOBBIT (Tang et al., arXiv:2411.01433)
+
+More sophisticated than FATE. Built on llama.cpp. **Code not released** — paper only as of Apr 2026.
+
+| | FATE | HOBBIT |
+|---|---|---|
+| Cache tiers | GPU VRAM pool only | mmap (disk) → pinned SRAM → VRAM (3-tier) |
+| Precision | Uniform | Mixed: hot experts = high precision, cold = low precision |
+| Prefetch prediction | Cross-layer + temporal | Token-level + layer-level + sequence-level |
+| Claimed speedup | ~3-5× (theoretical) | **9.93×** vs prior offloading systems |
+| Code available | ✅ (buggy on WSL2) | ❌ paper only |
+
+The stacked hierarchy is the key insight: experts start on disk (mmap'd), get pulled to pinned RAM on first access, then promoted to VRAM if hot. Mixed precision means a cache miss on a cold expert is cheaper (load at INT4, not FP16). Both of these directly address FATE's weaknesses.
+
+**When code releases:** high priority to test on native Linux. The `cudaHostRegister` requirement for pinned SRAM tier means WSL2 would still be problematic for the SRAM→VRAM async path.
+
+#### QuantumLeap / ExpertFlow
+
+Similar expert offload acceleration ideas. To be researched — may solve or work around the pinned memory requirement differently.
+
+---
+
+### Speculative Decoding — Qwen3-1.7B as Draft
+
+**What it is:** llama.cpp `--model-draft` + `--draft N`. Draft model proposes N tokens; main model verifies in one batched pass. If all accepted, N tokens for the cost of ~1 main pass → potential speedup proportional to acceptance rate.
+
+**Draft model:** `Qwen3-1.7B-Q4_K_M.gguf` (~1 GB). 28 fully dense attention layers.
+
+**Config:** `--parallel 1`, `--ctx-size 262144`, `--ctx-size-draft 262144`, `--cache-type-k/v-draft q4_0`, `--draft 5`, `--draft-p-min 0.6`. Draft KV = 8064 MiB. Total VRAM = 15.9 GB.
+
+**Results: ~10–11 tok/s. Slower than vanilla 19 tok/s despite 100% observed acceptance rate.**
+
+Why it failed — the draft model is the bottleneck:
+
+| | Qwen3.6-35B main | Qwen3-1.7B draft |
+|---|---|---|
+| Attention layers | **10** (rest are DeltaNet O(1)) | **28** (fully dense) |
+| Cost at 262K context | Scales well — DeltaNet is O(1)/token | Expensive — 28 full-attention layers all scale O(n) |
+| Effective cost per draft token | Low | **High** — nearly matches main model |
+
+The irony: Qwen3.6's hybrid DeltaNet architecture is fast *because* most layers are recurrent. A dense 1.7B draft ends up costing almost as much per token as the hybrid 35B main model at long contexts. The draft overhead cancels the savings from batched verification.
+
+Additional overhead:
+- `"the target and draft vocabs are not compatible — tokens will be translated"` — Qwen3.6 and Qwen3-1.7B have different vocab sizes; token translation adds per-token overhead
+- DeltaNet checkpoint-based rollback (required when a draft token is rejected) adds cost on top of normal rejection overhead
+
+**Conclusion:** Speculative decoding doesn't benefit hybrid-architecture MoE models with dense draft models. The technique assumes the draft is significantly cheaper than the main model — not true here. Would require a same-architecture draft (a hypothetical Qwen3.6-1.7B MoE hybrid that doesn't exist).
+
+---
+
+### MTP (Multi-Token Prediction) — Qwen3.6 Built-in Draft
+
+**What it is:** Qwen3.6 was trained with multi-step MTP heads. In llama.cpp these can be injected into the GGUF (MTP tensors not included in standard GGUF releases) to propose N tokens without a separate draft model. Should avoid the vocab mismatch and architecture mismatch issues that killed external spec decode.
+
+**Community work on Qwen3.5-27B (same architecture):** [NodeNestor/qwen3.5-27b-mtp-llamacpp](https://github.com/NodeNestor/qwen3.5-27b-mtp-llamacpp) + [quivent/qwen-mtp-tensors](https://github.com/quivent/qwen-mtp-tensors):
+- MTP tensors (~800 MB) extracted from HF safetensors via range requests and injected into existing Q4_K_M GGUF
+- Result: **12.5 tok/s vs 17 tok/s baseline — net negative** at 47.5% acceptance rate
+
+**Why it still failed:** Same root cause as external spec decode — DeltaNet checkpoint/restore overhead:
+- Each rejected draft token requires restoring recurrent state for all DeltaNet layers
+- Qwen3.5-27B has 48 DeltaNet layers → ~150 MiB of state to checkpoint per reject
+- 47.5% acceptance rate → break-even requires >70% OR near-zero checkpoint overhead
+- Neither is achievable with current llama.cpp DeltaNet implementation
+
+**Implication for Qwen3.6-35B-A3B:** Even fewer DeltaNet layers (30 vs 48) but adds MoE expert PCIe overhead on every draft-token eval. Net effect: likely similar or worse than Qwen3.5-27B results. The inject scripts (Qwen3.5-specific) would also need porting.
+
+**Status:** Not attempted. Given NodeNestor's results on the same architecture class, very low probability of a positive outcome. Defer to native Linux, where DeltaNet checkpoint overhead may be lower without WSL2 virtualization overhead.
+
+---
+
+### MTP Injection — How It Would Work (For Reference)
+
+The inject approach doesn't require re-quantizing the full model:
+1. `download_mtp_tensors.py` — HTTP range requests to HF safetensors to download only the ~800 MB MTP head weights
+2. `inject_mtp.py` — inserts tensors into existing GGUF in-place
+3. llama.cpp detects and uses them for speculative verification
+
+Scripts exist for Qwen3.5-27B in NodeNestor's repo. Qwen3.6 would need separate adaptation (different tensor names, 40 vs 64 layers).
+
+---
+
+### Why All Three Failed: A Common Thread
+
+| Technique | What it assumes | Why it broke here |
+|---|---|---|
+| FATE | `cudaHostRegister` works (native Linux) | WSL2 blocks host page pinning → serial synchronous copies |
+| Speculative decoding | Draft is much cheaper than main per token | DeltaNet main is O(1)/token; dense 1.7B draft is O(n)/token at long context |
+| MTP (built-in draft) | Checkpoint overhead is low enough | DeltaNet state restore on rejection costs more than the draft saves (confirmed on Qwen3.5-27B, same arch) |
+
+All three are sound techniques for their intended targets. None is compatible with the combination of WSL2/Docker + Qwen3.6's unusual DeltaNet hybrid architecture. **Vanilla CPU expert offloading at 19–25 tok/s is the right answer for this setup** — and for a 35B-class model at 262K context on a single 3090, that's genuinely competitive.
+
+---
+
+## 🔬 Quant Comparison: Q4_K_M vs Q8_0
+
+**Goal:** Understand VRAM cost of Q8_0 vs Q4_K_M and whether quality improvement justifies the tradeoff.
+
+Source: `unsloth/Qwen3.6-35B-A3B-GGUF`
+
+| Quant | File size | GPU (non-expert, estimated) | CPU expert RAM | VRAM for KV (4 slots) | Max ctx (4 slots) | Speed est |
+|---|---|---|---|---|---|---|
+| **Q4_K_M** (current) | 19.9 GB | ~4 GB | ~16 GB | ~13 GB | **262K** ✅ | **19–25 tok/s** |
+| **Q8_0** | 36.9 GB | ~8 GB | ~29 GB | ~9 GB | **~131K** ✅ | **~10–13 tok/s** est |
+| **MXFP4_MOE** | 21.7 GB | ~4–5 GB | ~17 GB | ~12–13 GB | **~200K** est | similar to Q4 |
+
+**Speed penalty for Q8:** Expert weights are 2× larger → 2× PCIe H2D load per expert → tokens/sec roughly halved. With CPU expert offload, throughput is proportional to expert load bandwidth.
+
+**MXFP4_MOE** (unsloth dynamic quant, 21.7 GB): Uses higher precision for sensitive layers, lower elsewhere. Similar VRAM profile to Q4_K_M but potentially better quality. Worth considering as an intermediate option.
+
+**Published quality benchmarks (Qwen3.6-35B-A3B, from community perplexity tests):**
+- Q8_0 vs Q4_K_M: typically ~0.1–0.3 ppl difference — marginal for coding tasks
+- Q4_K_M is already well above the threshold where quantization noise affects code reasoning
+- For a 35B-class model, Q4_K_M quality degradation vs BF16 is <2% on most coding benchmarks
+
+### Q8_0 Experiment Result — ⏳ In Progress
+
+Downloading `Qwen3.6-35B-A3B-Q8_0.gguf` (36.9 GB from unsloth). Plan:
+1. Swap container to Q8_0 GGUF with `--ctx-size 131072` (to compensate for larger non-expert GPU footprint)
+2. Measure VRAM with `nvidia-smi`
+3. Benchmark tok/s with same prompt as Q4_K_M baseline
+4. Decide: is quality improvement worth 2× speed penalty + halved context?
+
+> **Anticipated recommendation:** Q4_K_M stays as production config. Q8_0's 2× speed penalty and halved context are hard to justify for marginal quality gain. MXFP4_MOE (21.7 GB) is worth a future test as a middle ground.
+
+---
+
+## ⚡ Previous vLLM Deployment: GPT-OSS-20B (MXFP4) — ✅ SUCCESS
 
 **Deployed and working** as of 2026-04-22. Replaced Qwen3-Coder-30B-A3B AWQ (which replaced Devstral).
 
