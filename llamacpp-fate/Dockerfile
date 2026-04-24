@@ -25,11 +25,17 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libcurl4-openssl-dev \
     ca-certificates \
+    python3 \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /build
 
 RUN git clone --depth=1 https://github.com/ongunm/llama-moe-cache.git .
+
+# Fix staging-buffer race condition in FATE prefetch (WSL2/Docker-specific).
+# See patch-fate.py for full explanation.
+COPY patch-fate.py /build/patch-fate.py
+RUN python3 /build/patch-fate.py
 
 # libcuda.so.1 is not present at build time (no GPU driver in the builder).
 # -DGGML_CUDA_NO_VMM=ON disables CUDA Virtual Memory Management (cuMemCreate etc.)
