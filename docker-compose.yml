@@ -4,7 +4,7 @@
 #   docker compose --profile <model> up -d
 #   docker compose --profile <model> down
 #
-# Profiles: gpt-oss | nemotron | qwen36 | devstral | llama-qwen36 | llama-qwen36-spec | llama-fate-qwen36
+# Profiles: gpt-oss | nemotron | qwen36 | devstral | llama-qwen36 | llama-qwen36-apex | llama-qwen36-spec | llama-fate-qwen36
 # Only one model at a time (single GPU).
 #
 # Prerequisites:
@@ -189,6 +189,65 @@ services:
       - "512"                                            # chunked prefill
       - --kv-offload                                     # KV overflow to system RAM
       - --jinja                                          # Qwen3 native tool call template
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B APEX I-Balanced  (llama.cpp)
+  #
+  # APEX = Adaptive Precision for EXpert Models. MoE-aware imatrix quant:
+  #   - Layer-wise precision gradient: first/last 5 layers high precision, middle compressed
+  #   - imatrix calibrated on chat, code, reasoning, tool-calling, agentic traces
+  #   - KL max: 4.53 vs Q4_K_M's 7.86 — halves worst-case divergence
+  #   - Benchmarked lower KL max than Q8_0 (9.72) at less than half the size (24 GB vs 35 GB)
+  #   - From the LocalAI/mudler team: https://huggingface.co/mudler/Qwen3.6-35B-A3B-APEX-GGUF
+  #
+  # All other flags identical to llama-qwen36. VRAM math unchanged (~24 GB model in RAM).
+  # ------------------------------------------------------------
+  llama-qwen36-apex:
+    profiles: [llama-qwen36-apex]
+    container_name: llama-qwen36-apex
+    build: ./llamacpp
+    ipc: host
+    ports:
+      - "8000:8000"
+    volumes:
+      - hf_cache:/cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+    command:
+      - --model
+      - /cache/gguf/Qwen3.6-35B-A3B-APEX-I-Balanced.gguf
+      - --mmproj
+      - /cache/gguf/mmproj-F16.gguf                        # vision encoder (~858 MB VRAM)
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                        # N=0: all experts CPU; see llama-qwen36 for N=8/16/24 knob
+      - --ctx-size
+      - "1048576"                                        # 262144 tokens x 4 parallel slots
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"
+      - --parallel
+      - "4"
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"
+      - --kv-offload
+      - --jinja
       - --port
       - "8000"
       - --host
