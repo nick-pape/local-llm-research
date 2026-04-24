@@ -319,7 +319,7 @@ Source: `unsloth/Qwen3.6-35B-A3B-GGUF`
 |---|---|---|---|---|---|---|
 | **Q4_K_M** ✅ current | 19.9 GB | ~4 GB | ~16 GB | **~20 GB** | 19–25 tok/s | **19–25 tok/s** |
 | **Q8_0** ❌ rejected | 36.9 GB | ~8 GB | ~29 GB | **~16 GB** | 14 tok/s | **~5 tok/s** |
-| **MXFP4_MOE** 🧪 pending | 21.7 GB | ~4–5 GB | ~17 GB | **~19 GB** | TBD | TBD |
+| **MXFP4_MOE** ~~🧪 pending~~ | 21.7 GB | ~4–5 GB | ~17 GB | **~19 GB** | TBD | Superseded by APEX I-Balanced |
 
 **KV cache behavior:** `--kv-offload` is a safety valve — KV lives on VRAM and only spills to system RAM if VRAM fills. At typical session lengths (4 slots × 50–100K tokens ≈ 4–8 GB KV), all quants keep KV fully on VRAM. Q8 has 4 GB less headroom but is otherwise identical.
 
@@ -338,9 +338,9 @@ Multi-slot prefill degradation also observed in logs:
 
 **Verdict:** Q8_0 is unusable for multi-agent workloads on this setup. Q4_K_M stays. The marginal quality improvement (~0.1–0.3 ppl) doesn't come close to justifying a 75% throughput penalty.
 
-### MXFP4_MOE — 🧪 Pending
+### MXFP4_MOE — ⏭️ Superseded
 
-Downloading (`unsloth/Qwen3.6-35B-A3B-GGUF`, 21.7 GB). Similar VRAM profile to Q4_K_M (dynamic quant uses higher precision for sensitive layers). If expert weights stay similar size to Q4_K_M, PCIe bandwidth cost should be comparable → no throughput penalty. Quality may be better due to imatrix calibration. Test pending.
+Downloading (`unsloth/Qwen3.6-35B-A3B-GGUF`, 21.7 GB). **Superseded by APEX I-Balanced** before testing — APEX is the same size with MoE-aware layer-gradient precision and agentic imatrix calibration, KL max 4.53 vs baseline 7.86. No reason to benchmark MXFP4_MOE separately.
 
 ---
 
@@ -784,9 +784,9 @@ APEX I-Quality at 22 GB (+1 GB vs current) matches our PPL exactly but cuts KL m
 
 ---
 
-### MXFP4_MOE — Deferred
+### MXFP4_MOE — ⏭️ Superseded
 
-`Qwen3.6-35B-A3B-MXFP4_MOE.gguf` (21.7 GB) is downloaded and sitting on the hf_cache volume. Similar VRAM profile to Q4_K_M but uses dynamic/imatrix quantization with higher precision on sensitive layers. Test when time allows — compare tok/s and generation quality to Q4_K_M baseline.
+`Qwen3.6-35B-A3B-MXFP4_MOE.gguf` (21.7 GB) is downloaded on the hf_cache volume. Was intended as a quality upgrade over Q4_K_M via imatrix calibration — but **APEX I-Balanced supersedes it**. APEX is the same size, has MoE-aware layer-wise precision gradients, imatrix calibration on agentic/tool-calling traces, and a measured KL max of 4.53 vs Q4_K_M's 7.86. No need to benchmark MXFP4_MOE — APEX is the better quant at the same file size.
 
 ---
 
