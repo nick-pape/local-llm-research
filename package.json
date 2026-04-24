@@ -1,0 +1,12 @@
+{
+  "name": "vllm-proxy",
+  "version": "1.0.0",
+  "description": "Proxy for local LLM inference servers",
+  "main": "vllm-proxy.js",
+  "scripts": {
+    "start": "node vllm-proxy.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
