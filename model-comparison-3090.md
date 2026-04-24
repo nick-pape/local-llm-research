@@ -636,6 +636,68 @@ SWE-bench %
 
 ---
 
+## 🔮 Future Work
+
+### Vision Encoder (mmproj) — Load & Test
+
+Qwen3.6-35B-A3B is a **VLM** (Type: "Causal Language Model with Vision Encoder"). The vision encoder is available as a separate GGUF file in the unsloth repo and loads alongside the LLM via llama.cpp's `--mmproj` flag.
+
+- **File:** `mmproj-F16.gguf` — **899 MB** (F16 precision)
+- **VRAM hit:** ~900 MB — negligible at N=0 (18+ GB free)
+- **Use case:** Playwright screenshot understanding in agentic coding, UI bug analysis, diagram reading
+- **Status:** Not yet downloaded/tested. Download: `curl -L https://huggingface.co/unsloth/Qwen3.6-35B-A3B-GGUF/resolve/main/mmproj-F16.gguf`
+- **llama.cpp flag:** add `--mmproj /cache/gguf/mmproj-F16.gguf` to the docker-compose command
+
+---
+
+### Fine-Tuning Experiments (QLoRA)
+
+The `unsloth/Qwen3.6-35B-A3B` repo is specifically set up for Unsloth's QLoRA training pipeline. **24GB VRAM is likely sufficient** for LoRA on attention layers with short-to-medium sequences.
+
+**Memory estimate (QLoRA, attention-only LoRA rank=16):**
+| Component | VRAM |
+|---|---|
+| Base model NF4 (all experts loaded) | ~10 GB |
+| LoRA adapters | ~300 MB |
+| Optimizer states (LoRA only) | ~600 MB |
+| Activations (batch=1, seq=2K) | ~2–4 GB |
+| **Total** | **~13–15 GB ✅** |
+
+**Planned experiments, by feasibility:**
+
+| Experiment | Seq length | Feasibility | Approach |
+|---|---|---|---|
+| Style clone (texts, writing samples) | ~512–1K | ✅ easy | QLoRA, attn layers, small dataset |
+| RLHF from session ratings (DPO) | ~4–8K | ✅ likely | DPO avoids reference model copy |
+| Full agent session rollouts | 50K+ | ❌ needs chunking | Out of scope for 24GB |
+
+**Why DPO for RLHF:** DPO (Direct Preference Optimization) collapses the reference model into a math term — no second model copy in VRAM. PPO requires a live reference model, doubling VRAM requirements. For "rate my sessions" RLHF, collect (chosen, rejected) response pairs and run DPO.
+
+**Training stack:** Unsloth + `unsloth/Qwen3.6-35B-A3B` (BF16 base, training-patched). HuggingFace `trl` library for DPO trainer.
+
+---
+
+### Fine-Tune Variants to Evaluate
+
+Trending community fine-tunes of Qwen3.6-35B-A3B worth testing once a GGUF is available:
+
+| Model | Downloads | Notes |
+|---|---|---|
+| `hesamation/Qwen3.6-35B-A3B-Claude-4.6-Opus-Reasoning-Distilled` | 4.45k | **Highest priority** — Claude Opus reasoning distilled in; may improve multi-step agentic tasks |
+| `huihui-ai/Huihui-Qwen3.6-35B-A3B-abliterated` | 2.79k | Reputable abliteration author; useful for uncensored creative/research tasks |
+| `FINAL-Bench/Darwin-36B-Opus` | 371 | Very new, Opus-influenced, high early likes |
+| `tvall43/Qwen3.6-35B-A3B-heretic` | 1.92k | Heretic-style fine-tune |
+
+Key question for any fine-tune: **does it preserve tool calling reliability?** Zero invalid tool calls is the baseline to beat.
+
+---
+
+### MXFP4_MOE — Deferred
+
+`Qwen3.6-35B-A3B-MXFP4_MOE.gguf` (21.7 GB) is downloaded and sitting on the hf_cache volume. Similar VRAM profile to Q4_K_M but uses dynamic/imatrix quantization with higher precision on sensitive layers. Test when time allows — compare tok/s and generation quality to Q4_K_M baseline.
+
+---
+
 ## Hardware Notes
 
 - **FP8 KV cache:** Works on 3090 (SM 8.6) with FlashInfer backend (Mistral, Qwen, Qwen3MoE). Does NOT work with Triton backend (Gemma 4).
