@@ -172,6 +172,40 @@ N=16  blk\.(1[6-9]|[2-3][0-9])\.ffn.*exps=CPU
 N=24  blk\.(2[4-9]|3[0-9])\.ffn.*exps=CPU
 ```
 
+#### APEX I-Balanced Expert Pinning Sweep (Apr 2026)
+
+Full N=0..11 sweep on APEX I-Balanced (23.8 GB). Benchmark: red-black tree implementation prompt (4096 max tokens). Quality check on N=0 and N=1: both PASS.
+
+| N | Model buf (MiB) | VRAM Used (MiB) | VRAM Free (MiB) | tok/s | Notes |
+|---|---|---|---|---|---|
+| **0** | 1,614 | 18,098 | 6,225 | **19.15** | ← production default |
+| 1 | 2,244 | 18,911 | 5,412 | 20.05 | KV on GPU |
+| 2 | 2,874 | 19,199 | 5,124 | 19.85 | KV on GPU |
+| 3 | 3,504 | 19,775 | 4,548 | 20.70 | KV on GPU |
+| 4 | 4,134 | 20,350 | 3,973 | 20.45 | KV on GPU |
+| 5 | 4,764 | 21,425 | 2,898 | 21.46 | KV on GPU |
+| 6 | 5,292 | 22,011 | 2,312 | 21.77 | KV on GPU |
+| 7 | 5,820 | 22,483 | 1,840 | 22.89 | KV on GPU |
+| 8 | 6,382 | 23,071 | 1,252 | 22.13 | KV on GPU ← N=8 ceiling |
+| 9 | 6,910 | 23,135 | 1,188 | 23.26 | ⚠️ KV spillover to RAM |
+| 10 | 7,438 | 23,154 | 1,169 | 23.76 | ⚠️ KV spillover to RAM |
+| 11 | 8,000 | 23,437 | 886 | 24.56 | ⚠️ KV spillover to RAM |
+
+**Each APEX layer = ~628 MiB VRAM** (vs ~400 MiB for Q4_K_M — higher precision edge layers).
+
+**Linear regression (N=0..8, KV fully on GPU):**
+```
+tok/s = 0.417 × N + 19.27    R² = 0.896
+Gain per layer pinned: +0.42 tok/s (+2.2% per layer)
+N=0 baseline: 19.3 tok/s  →  N=8 ceiling: 22.6 tok/s
+```
+N=9–11 are excluded from regression: the synthetic benchmark doesn't stress KV cache, so tok/s appears to keep rising — but under real 262K context load, KV spillover over PCIe would cause significant degradation. Hard OOM never triggered because 128 GB RAM absorbs unlimited KV overflow.
+
+**N=0 is still the right production default** — the 10% tok/s gap vs N=8 is acceptable because:
+1. Better quantization (KL max 4.53 vs Q4_K_M's 7.86) means fewer wasted tokens on bad plans and dead-end reasoning
+2. 6.2 GB VRAM free keeps all 4×262K KV slots fully GPU-resident
+3. FATE/HOBBIT on native Linux will close the speed gap without VRAM cost
+
 ---
 
 

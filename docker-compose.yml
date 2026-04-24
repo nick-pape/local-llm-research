@@ -112,6 +112,7 @@ services:
 
   # ------------------------------------------------------------
   # Qwen3.6-35B-A3B Q4_K_M  (SWE-bench 73.4% | 262K native ctx | llama.cpp)
+  # NOTE: superseded by llama-qwen36-apex as production default.
   #
   # Strategy: MoE expert weights (~18GB) offloaded to CPU RAM via -ot regex.
   # Only non-expert weights (~3-4GB) + KV cache on GPU → ~20GB free for KV.
