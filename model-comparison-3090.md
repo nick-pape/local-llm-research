@@ -4,7 +4,7 @@
 > **Hardware:** RTX 3090 (24GB, SM 8.6 Ampere), 128GB RAM, Windows + Docker Desktop + WSL2  
 > **Runtime:** llama.cpp in Docker (current); vLLM explored and documented below  
 > **Generated:** 2026-04-21  
-> **Last updated:** 2026-04-24 — Config locked; model card experiments completed
+> **Last updated:** 2026-04-26 — FATE v2 experiments completed; ktransformers next
 
 ---
 
@@ -51,37 +51,45 @@ Three Qwen3.6 sampling profiles per model card. **CODING** applied as default:
 
 ## 🧪 Acceleration Experiments
 
-### FATE — GPU Expert Caching
+### FATE v2 — GPU Expert Caching (Fork)
 
-**What it is:** [ongunm/llama-moe-cache](https://github.com/ongunm/llama-moe-cache) fork of llama.cpp. Caches expert tensors in a GPU VRAM pool, eliminating PCIe H2D loads for cached hits.
+**What it is:** Our fork of [ongunm/llama-moe-cache](https://github.com/ongunm/llama-moe-cache) at [nick-pape/llama-moe-cache](https://github.com/nick-pape/llama-moe-cache), branch `wsl2-staging-pool`. Complete rewrite of FATE as "late-cache + static pinning" — reactive LRU cache with frequency-based admission, explicit `cudaMemcpyDeviceToDevice`, and async populate.
 
-**Expected win:** Expert caching should turn PCIe-bound tokens into pure GPU compute → potential 3-5× throughput improvement.
+**FATE v1 results (original upstream code):** 3–5 tok/s (4-5× SLOWER than vanilla). Two WSL2-specific bugs:
 
-**Results: 3–5 tok/s (4-5× SLOWER than vanilla 19 tok/s). Unusable.**
+1. **Staging buffer race → garbage output:** Single `prefetch.staging` buffer reused across `cudaMemcpyAsync` calls — CPU overwrites before GPU finishes reading. Fixed in our fork by removing staging branch.
+2. **`cudaHostRegister` failure → serial copies:** WSL2 can't pin arbitrary host pages. Fixed in our fork with a pool of `cudaMallocHost` pinned buffers.
 
-Root cause — two independent bugs, both surfaced only on WSL2/Docker:
+**FATE v2 results (our fork, all WSL2 bugs fixed):**
 
-**Bug 1 — Staging buffer race → garbage output (correctness)**
-- `fate_system::on_expert_copy()` reuses a single `prefetch.staging` pinned buffer across multiple `cudaMemcpyAsync` calls
-- CPU `memcpy(staging, expertN)` overwrites the buffer before the GPU finishes reading it for expertN-1
-- All pool slots end up with the last expert's weights → cache hits serve wrong weights → `?????` output
-- Only triggers on WSL2: `cudaHostRegister` fails there, activating the staging fallback; native Linux uses direct pinned copies and the race doesn't occur
-- **Fix:** remove the staging branch, always call `fate_prefetch_h2d(stream, dst, src_non_pinned, n)` directly — patch applied in `llamacpp-fate/patch-fate.py`, applied at Docker build time
+| Config | Hit Rate | tok/s | vs Vanilla | Notes |
+|--------|----------|-------|------------|-------|
+| Production vanilla (build 8895) | N/A | **19** | baseline | batched consecutive-expert path |
+| Fork vanilla (no --fate) | N/A | 17.7-18.3 | -5% | older GCC in Docker image |
+| Always-false hook (per-expert overhead floor) | N/A | 16.5-16.8 | -12% | hook switches to per-expert iteration |
+| Skip ALL copies (compute only, garbage output) | N/A | 49-53 | +163% | proves compute is only 20ms/token |
+| Skip 50% copies (even=skip, odd=H2D) | N/A | 24.7 | +30% | proves linear H2D scaling |
+| FATE v2 unoptimized | 64% | 14-15.4 | -21% | string parsing + hash maps |
+| FATE v2 optimized (cudaMemcpyDefault) | 69.5% | 15.6-16.6 | -14% | name cache + flat freq array |
+| **FATE v2 explicit D2D + populate** | **71%** | **17.4-17.6** | **-8%** | cudaMemcpyDeviceToDevice |
+| **FATE v2 low KV + explicit D2D** | **71.4%** | **17.0-17.9** | **-6%** | 340MB KV, no WDDM pressure |
 
-**Bug 2 — `cudaHostRegister` failure → performance regression (unfixable on WSL2)**
-- Without pinnable host pages, every H2D expert copy is synchronous (blocking CPU thread)
-- 960 serialized PCIe copies per token (40 layers × 8 experts × 3 tensors) completely stalls the pipeline
-- Pool hit rate is irrelevant — fill and prefetch copies are the bottleneck regardless
-- **Root cause:** WSL2's virtual memory model prevents `cudaHostRegister` from pinning arbitrary host pages. Not fixable without native Linux.
-- Mitigation options (if running on native Linux): (a) N staging buffers, one per expert in the loop; (b) detect WSL2 at init and disable prefetch
+**Root cause — per-expert hook overhead is the fundamental ceiling:**
 
-**Conclusion:** FATE correctness is fixed (patch exists). FATE performance on WSL2 is a hard blocker — independent of the correctness fix. Vanilla llama.cpp wins on this machine.
+The ggml backend (`ggml-backend.cpp` lines 1582-1613) has two code paths for expert tensor copies:
+- **No hook (batched path):** Groups consecutive experts and copies them in batches → fast
+- **Hook set (per-expert path):** Iterates and calls hook for each expert individually → ~2 tok/s overhead
 
-**GitHub issues filed on ongunm/llama-moe-cache:** [Bug 1 (correctness)](https://github.com/ongunm/llama-moe-cache/issues/1#issuecomment-4313401928) · [Bug 2 (WSL2 perf)](https://github.com/ongunm/llama-moe-cache/issues/2)
+This means ANY hook-based approach (FATE, or any future expert cache) will be ~2 tok/s slower than vanilla, regardless of cache hit rate. At 71% D2D hit rate, the D2D savings (~3ms/token) can't overcome the hook dispatch cost (~5ms/token).
 
-**Retry on native Linux:** `cudaHostRegister` works on native Linux → FATE should deliver its promised speedup. Worth retesting after migration.
+**Additional findings:**
+- `cudaMemcpyDefault` is slower than explicit `cudaMemcpyDeviceToDevice` by ~1-2 tok/s on RTX 3090 WSL2 — direction-detection overhead at 960 calls/token
+- WDDM memory pressure is a real but modest factor (~0.5-1 tok/s)
+- D2D saves only ~4.5µs per copy vs H2D (not theoretical ~35µs) — likely WSL2 GPU-PV overhead
 
-**FATE is also the key unlock for bigger models** — see scaling analysis below.
+**Conclusion:** FATE v2 is a well-optimized dead end. The per-expert hook overhead in ggml-backend.cpp is a hard architectural ceiling. Beating vanilla requires either upstream ggml changes (HOBBIT-style layer-level batching) or a fundamentally different approach (ktransformers CPU expert compute).
+
+**GitHub issues filed:** [Bug 1 (correctness)](https://github.com/ongunm/llama-moe-cache/issues/1#issuecomment-4313401928) · [Bug 2 (WSL2 perf)](https://github.com/ongunm/llama-moe-cache/issues/2)
 
 ---
 
@@ -106,9 +114,11 @@ Qwen3.6-35B-A3B achieves 19–25 tok/s because it has only **3B active params pe
 
 **Larger models on this machine are bottlenecked by PCIe bandwidth, not GPU compute.** Adding VRAM or faster GPU wouldn't help — the expert weights are in RAM and must transit the PCIe bus on every token.
 
-**The unlock: FATE / HOBBIT on native Linux.** Once hot experts are cached in VRAM, PCIe is only hit on cache misses. At a 70%+ hit rate (plausible for real workloads with skewed expert activation), a 200B model could actually be *faster* than vanilla 35B offloading — you're doing VRAM reads instead of PCIe transfers for most experts. This is why HOBBIT's 9.93× claim is plausible: the baseline they're beating is exactly our current situation.
+**The unlock: ktransformers (CPU expert compute).** Instead of copying experts over PCIe, compute expert FFNs directly on CPU using AVX2-optimized kernels. This eliminates PCIe as the bottleneck entirely — CPU memory bandwidth (~50 GB/s DDR4) feeds expert compute directly. Reported 50-65 tok/s for Qwen3.6-35B-A3B on similar hardware. For larger models, CPU expert compute scales with CPU core count and memory bandwidth, not PCIe.
 
-**Practical implication:** Don't bother testing GLM, MiniMax, or Qwen3-235B on this machine until migrated to native Linux with FATE working. The numbers will be disappointing for a different reason than quality.
+**Alternative unlock: HOBBIT-style layer batching on native Linux.** Batched expert copies at layer level (not per-expert hooks) could recover the D2D advantage. But requires upstream ggml-backend changes and benefits from native Linux (no WSL2/WDDM overhead).
+
+**Practical implication:** ktransformers is the most promising path for both current model acceleration and future larger-model support on this hardware.
 
 ### SOTA Frontier Models — Hardware Feasibility (Apr 2026)
 
@@ -162,7 +172,7 @@ To run Kimi-K2.6 or GLM-5.1 with `-ot` expert offloading you'd need ~512 GB RAM 
 
 **Key insight:** The bigger win at N=0 isn't throughput — it's that **only ~10 GB total VRAM is consumed**, leaving ~14 GB free for KV cache across 4×256K slots and room to run a model zoo on the same card. N=0 + 4×256K + zero invalid tool calls is the sweet spot until FATE/HOBBIT on native Linux.
 
-**FATE/HOBBIT is the real fix.** Static pinning is blunt — all experts in pinned layers stay on GPU even if never used, and you pay the full VRAM cost regardless of which experts actually fire. FATE/HOBBIT is dynamic — only hot experts stay resident, cold ones get evicted. That delivers the throughput benefit of N=16 *at the VRAM cost of N=0*. Static pinning's value is as a **ceiling measurement**: N=16 giving 32–36 tok/s single-slot tells you roughly what FATE should deliver on native Linux once the `cudaHostRegister` blocker is gone.
+**FATE/HOBBIT is not the answer (see above).** Static pinning is blunt — all experts in pinned layers stay on GPU even if never used, and you pay the full VRAM cost regardless of which experts actually fire. Dynamic caching (FATE) delivers ~71% hit rate but the per-expert hook overhead negates the D2D savings. Static pinning's value is as a **ceiling measurement**: N=16 giving 32–36 tok/s single-slot shows the upper bound for any PCIe-reduction approach. ktransformers (CPU expert compute) is the better path forward.
 
 **`-ot` regex reference** (edit in `docker-compose.yml`):
 ```
@@ -204,7 +214,7 @@ N=9–11 are excluded from regression: the synthetic benchmark doesn't stress KV
 **N=0 is still the right production default** — the 10% tok/s gap vs N=8 is acceptable because:
 1. Better quantization (KL max 4.53 vs Q4_K_M's 7.86) means fewer wasted tokens on bad plans and dead-end reasoning
 2. 6.2 GB VRAM free keeps all 4×262K KV slots fully GPU-resident
-3. FATE/HOBBIT on native Linux will close the speed gap without VRAM cost
+3. ktransformers (CPU expert compute) is the next acceleration path to try
 
 **KV budget note:** `--ctx-size 1048576` is intentionally 4 × 262,144. This covers both usage modes with the same 10.9 GB KV allocation:
 - **Multi-agent:** 4 slots × 262K = each agent gets the model's full native context
@@ -218,23 +228,27 @@ The sweep data is valid for both cases — worst-case KV pressure is identical w
 
 #### HOBBIT (Tang et al., arXiv:2411.01433)
 
-More sophisticated than FATE. Built on llama.cpp. **Code not released** — paper only as of Apr 2026.
+Built on llama.cpp (+8000 LOC). **Code not released** as of Apr 2026.
 
-| | FATE | HOBBIT |
+**Three-level hierarchy:**
+1. **Token-level:** Use gate weight magnitude as expert importance proxy (0.99 Pearson correlation with output magnitude). On cache miss, serve Q2 copy of low-importance experts instantly (<0.5ms) while loading Q4 in background. <0.5% perplexity loss.
+2. **Layer-level:** Predict layer N+1's experts while computing layer N using gate input similarity across consecutive residual layers. 97% top-1 accuracy for next layer, ~90% for N+2.
+3. **Sequence-level:** LRU+frequency hybrid cache management across entire sequence.
+
+**Key insight vs our FATE v2:** HOBBIT intercepts at **layer level** (batch all 8 experts in one copy), not per-expert hooks. This avoids our 2 tok/s hook overhead problem entirely. Batched copies reduce dispatch overhead from ~2ms → <0.1ms per layer.
+
+**9.93× speedup** is vs EdgeMoE baseline (SSD-based, weak). Real value is the architecture: layer-level batching + mixed-precision fallback is the correct approach for GPU expert caching.
+
+| | FATE v2 (our fork) | HOBBIT |
 |---|---|---|
-| Cache tiers | GPU VRAM pool only | mmap (disk) → pinned SRAM → VRAM (3-tier) |
-| Precision | Uniform | Mixed: hot experts = high precision, cold = low precision |
-| Prefetch prediction | Cross-layer + temporal | Token-level + layer-level + sequence-level |
-| Claimed speedup | ~3-5× (theoretical) | **9.93×** vs prior offloading systems |
-| Code available | ✅ (buggy on WSL2) | ❌ paper only |
+| Interception | Per-expert hook (ggml-backend.cpp) | Layer-level batch |
+| Copy overhead | ~2 tok/s (960 hook calls/token) | <0.1ms/layer (batched) |
+| Cache miss handling | Vanilla H2D (full stall) | Q2 fallback (instant) + async Q4 load |
+| Prediction | Reactive (frequency-based) | Cross-layer gate similarity (97% accuracy) |
+| Peak vs vanilla | -6% (slower) | Claimed +200-900% (vs offloading baselines) |
+| Code available | ✅ github.com/nick-pape/llama-moe-cache | ❌ paper only |
 
-The stacked hierarchy is the key insight: experts start on disk (mmap'd), get pulled to pinned RAM on first access, then promoted to VRAM if hot. Mixed precision means a cache miss on a cold expert is cheaper (load at INT4, not FP16). Both of these directly address FATE's weaknesses.
-
-**When code releases:** high priority to test on native Linux. The `cudaHostRegister` requirement for pinned SRAM tier means WSL2 would still be problematic for the SRAM→VRAM async path.
-
-#### QuantumLeap / ExpertFlow
-
-Similar expert offload acceleration ideas. To be researched — may solve or work around the pinned memory requirement differently.
+**If HOBBIT code releases:** Would require native Linux (same `cudaHostRegister` constraint for pinned SRAM tier). Layer-level batching idea could be independently implemented as an ggml-backend.cpp upstream change.
 
 ---
 
@@ -297,15 +311,20 @@ Scripts exist for Qwen3.5-27B in NodeNestor's repo. Qwen3.6 would need separate 
 
 ---
 
-### Why All Three Failed: A Common Thread
+### Why All Four Failed: A Common Thread
 
 | Technique | What it assumes | Why it broke here |
 |---|---|---|
-| FATE | `cudaHostRegister` works (native Linux) | WSL2 blocks host page pinning → serial synchronous copies |
+| FATE v1 | `cudaHostRegister` works (native Linux) | WSL2 blocks host page pinning → serial synchronous copies |
+| FATE v2 | D2D cache hits faster than batched H2D | Per-expert hook overhead (2 tok/s) exceeds D2D savings |
 | Speculative decoding | Draft is much cheaper than main per token | DeltaNet main is O(1)/token; dense 1.7B draft is O(n)/token at long context |
 | MTP (built-in draft) | Checkpoint overhead is low enough | DeltaNet state restore on rejection costs more than the draft saves (confirmed on Qwen3.5-27B, same arch) |
 
-All three are sound techniques for their intended targets. None is compatible with the combination of WSL2/Docker + Qwen3.6's unusual DeltaNet hybrid architecture. **Vanilla CPU expert offloading at 19–25 tok/s is the right answer for this setup** — and for a 35B-class model at 262K context on a single 3090, that's genuinely competitive.
+All four are sound techniques for their intended targets. FATE v1 is blocked by WSL2. FATE v2 is blocked by ggml-backend.cpp's per-expert hook architecture. Spec decode and MTP are blocked by DeltaNet's high checkpoint/restore cost.
+
+**Next approach: ktransformers** — computes expert FFNs on CPU (AVX2) instead of copying to GPU. Eliminates PCIe as the bottleneck entirely. Reported 50-65 tok/s for Qwen3.6-35B-A3B on similar hardware. See [ktransformers setup doc](docs/ktransformers-setup.md).
+
+**Fallback: Bare Linux** — WSL2/WDDM adds overhead to every CUDA call. Our D2D saves 4.5µs vs theoretical 35µs per expert copy. Native Linux with HOBBIT-style layer batching could recover the D2D advantage. Dual-boot or dedicated partition.
 
 ---
 

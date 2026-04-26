@@ -1,17 +1,20 @@
 # llama.cpp + FATE expert caching — CUDA server image
 #
-# Builds from source: github.com/ongunm/llama-moe-cache (llama.cpp fork)
+# Builds from source: github.com/nick-pape/llama-moe-cache (fork with WSL2 fixes)
 # FATE adds a GPU-resident expert cache with predictive prefetching for MoE models.
 #
-# Why FATE works well for Qwen3.6-35B-A3B (Qwen3 MoE, 128 experts, 8 active):
-#   - Expert tensors are small (~1 MB each, high sparsity 6.25%)
-#   - Working set ~600 MB << pool 6 GB → near-zero inter-token churn
-#   - 99.5% cache hit rate → D2D GPU copies at 500 GB/s vs PCIe H2D at 25 GB/s
-#   - Expected ~2x generation speedup over vanilla offloading
+# WSL2 fixes applied (wsl2-staging-pool branch):
+#   - cudaHostRegisterReadOnly flag for read-only mmap'd GGUF data
+#   - 48-buffer cudaMallocHost staging pool (round-robin, no race condition)
+#   - Adaptive: direct pinned DMA when available, staging pool fallback
 #
-# --no-mmap is required: enables cudaHostRegister on expert pages,
-# eliminating the staging memcpy bottleneck (10 GB/s → 25 GB/s).
-# User has 128 GB RAM so preloading the 20 GB GGUF is fine.
+# Why FATE works well for Qwen3.6-35B-A3B (256 experts, 8 active):
+#   - Expert tensors are small (~1.5 MB each, high sparsity 3.125%)
+#   - Working set ~500-650 MB << pool 5 GB → near-zero inter-token churn
+#   - >95% cache hit rate → D2D GPU copies at 500 GB/s vs PCIe H2D at 22 GB/s
+#   - Expected ~1.5-2x generation speedup over vanilla offloading
+#
+# --no-mmap is NOT required with the staging pool fix.
 #
 # Target GPU: RTX 3090 (SM 8.6 Ampere)
 
@@ -30,12 +33,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 WORKDIR /build
 
-RUN git clone --depth=1 https://github.com/ongunm/llama-moe-cache.git .
+RUN git clone --depth=1 --branch wsl2-staging-pool \
+    https://github.com/nick-pape/llama-moe-cache.git .
 
-# Fix staging-buffer race condition in FATE prefetch (WSL2/Docker-specific).
-# See patch-fate.py for full explanation.
-COPY patch-fate.py /build/patch-fate.py
-RUN python3 /build/patch-fate.py
+# WSL2 fixes are in the branch — no patching needed.
+# patch-fate.py kept in repo as documentation of the original Bug 1 fix.
 
 # libcuda.so.1 is not present at build time (no GPU driver in the builder).
 # -DGGML_CUDA_NO_VMM=ON disables CUDA Virtual Memory Management (cuMemCreate etc.)

@@ -1,0 +1,265 @@
+# llama.cpp model configurations for RTX 3090
+#
+# Usage:
+#   docker compose -f docker-compose.llamacpp.yml --profile <model> up -d
+#   docker compose -f docker-compose.llamacpp.yml --profile <model> down
+#
+# Profiles: llama-qwen36 | llama-qwen36-apex | llama-qwen36-spec | llama-fate-qwen36
+# Only one model at a time (single GPU).
+# For vLLM models, use docker-compose.yml instead.
+#
+# Prerequisites:
+#   docker volume create hf_cache
+#   # Copy models in once: see README.md § HF cache volume
+
+name: llamacpp
+
+volumes:
+  hf_cache:
+    external: true
+
+x-llamacpp-common: &llamacpp-common
+  ipc: host
+  ports:
+    - "8000:8000"
+  volumes:
+    - hf_cache:/cache
+  deploy:
+    resources:
+      reservations:
+        devices:
+          - driver: nvidia
+            count: all
+            capabilities: [gpu]
+  restart: unless-stopped
+
+services:
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B Q4_K_M  (SWE-bench 73.4% | 262K native ctx | llama.cpp)
+  # NOTE: superseded by llama-qwen36-apex as production default.
+  #
+  # Strategy: MoE expert weights (~18GB) offloaded to CPU RAM via -ot regex.
+  # Only non-expert weights (~3-4GB) + KV cache on GPU → ~20GB free for KV.
+  #
+  # VRAM math:
+  #   Non-expert weights:  ~4 GB
+  #   KV cache (q8_0, 4 slots × 262K, 10 attn layers): ~13 GB
+  #   DeltaNet states (54 layers, fixed O(d²), not seq-len):  ~1 GB
+  #   Total:              ~16 GB  →  8 GB VRAM headroom on 3090
+  #
+  # -ot regex: static expert pinning knob — controls which MoE expert tensors stay on GPU vs CPU.
+  #   Qwen3.6 has 40 layers (0-39), each with ffn_*_exps tensors (~400 MB/layer at Q4_K_M).
+  #   Layers NOT matched by the regex stay on GPU (pinned). Layers matched go to CPU RAM.
+  #   Tune N (first N layers pinned on GPU) based on available VRAM headroom:
+  #
+  #   N= 0 all CPU  (baseline):   blk\.\d+\.ffn.*exps=CPU                   ~0 GB pinned
+  #   N= 8 pin 0-7  (safe):       blk\.([89]|[1-3][0-9])\.ffn.*exps=CPU     ~3.2 GB pinned
+  #   N=16 pin 0-15 (moderate):   blk\.(1[6-9]|[2-3][0-9])\.ffn.*exps=CPU   ~6.4 GB pinned
+  #   N=24 pin 0-23 (aggressive): blk\.(2[4-9]|3[0-9])\.ffn.*exps=CPU       ~9.6 GB pinned
+  #
+  # NOTE: --cache-reuse NOT supported by Qwen3.6 DeltaNet hybrid (silently disabled).
+  # ------------------------------------------------------------
+  llama-qwen36:
+    <<: *llamacpp-common
+    profiles: [llama-qwen36]
+    container_name: llama-qwen36
+    build: ./llamacpp
+    command:
+      - --model
+      - /cache/gguf/Qwen-Qwen3.6-35B-A3B-Q4-K-M.gguf
+      - --mmproj
+      - /cache/gguf/mmproj-F16.gguf                        # vision encoder (~858 MB VRAM)
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                         # N=0: all experts CPU; see comment above for N=8/16/24 knob
+      - --ctx-size
+      - "1048576"                                          # 262144 tokens x 4 parallel slots (model native max)
+      - --cache-type-k
+      - q8_0                                               # INT8 KV (approx vLLM fp8)
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"                                               # explicit: avoids eating next arg
+      - --parallel
+      - "4"
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"                                              # chunked prefill
+      - --kv-offload                                       # KV overflow to system RAM
+      - --jinja                                            # Qwen3 native tool call template
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B APEX I-Balanced  (llama.cpp)  ← PRODUCTION DEFAULT
+  #
+  # APEX = Adaptive Precision for EXpert Models. MoE-aware imatrix quant:
+  #   - Layer-wise precision gradient: first/last 5 layers high precision, middle compressed
+  #   - imatrix calibrated on chat, code, reasoning, tool-calling, agentic traces
+  #   - KL max: 4.53 vs Q4_K_M's 7.86 — halves worst-case divergence
+  #   - Benchmarked lower KL max than Q8_0 (9.72) at less than half the size (24 GB vs 35 GB)
+  #   - From the LocalAI/mudler team: https://huggingface.co/mudler/Qwen3.6-35B-A3B-APEX-GGUF
+  #
+  # All other flags identical to llama-qwen36. VRAM math unchanged (~24 GB model in RAM).
+  # ------------------------------------------------------------
+  llama-qwen36-apex:
+    <<: *llamacpp-common
+    profiles: [llama-qwen36-apex]
+    container_name: llama-qwen36-apex
+    build: ./llamacpp
+    command:
+      - --model
+      - /cache/gguf/Qwen3.6-35B-A3B-APEX-I-Balanced.gguf
+      - --mmproj
+      - /cache/gguf/mmproj-F16.gguf                        # vision encoder (~858 MB VRAM)
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                         # N=0: all experts CPU; see llama-qwen36 for N=8/16/24 knob
+      - --ctx-size
+      - "1048576"                                          # 262144 tokens x 4 parallel slots
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"
+      - --parallel
+      - "4"
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"
+      - --kv-offload
+      - --jinja
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B Q4_K_M + speculative decoding  (llama.cpp)
+  #
+  # Draft model: Qwen3-1.7B Q4_K_M — same tokenizer family, fully on GPU.
+  #
+  # How it helps with CPU-offloaded MoE:
+  #   Single-token eval loads each expert once per token (expensive PCIe H2D).
+  #   Batched verify (--draft 5) loads each expert ONCE for 5 tokens →
+  #   amortizes PCIe H2D cost across 5 tokens per batch.
+  #   Expected: ~1.5-2.5× throughput depending on acceptance rate.
+  #
+  # VRAM math (--parallel 1, single 262K slot):
+  #   Main non-expert weights:                ~4.0 GB
+  #   Main KV (10 attn layers, 262K, q8_0):   ~3.3 GB
+  #   DeltaNet recurrent states:              ~0.3 GB
+  #   Draft weights (Qwen3-1.7B Q4_K_M):     ~1.0 GB
+  #   Draft KV (28 layers, 262K, q4_0):      ~3.5 GB
+  #   Total:                                 ~12.1 GB → ~12 GB headroom on 3090
+  #
+  # --parallel 1: spec decoding doesn't scale across slots — use llama-qwen36 for multi-agent.
+  # NOTE: ngram spec decode ruled harmful for DeltaNet hybrids (halves tok/s). Do not use.
+  # ------------------------------------------------------------
+  llama-qwen36-spec:
+    <<: *llamacpp-common
+    profiles: [llama-qwen36-spec]
+    container_name: llama-qwen36-spec
+    build: ./llamacpp
+    command:
+      - --model
+      - /cache/gguf/Qwen-Qwen3.6-35B-A3B-Q4-K-M.gguf
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                         # MoE expert tensors -> CPU RAM
+      - --model-draft
+      - /cache/gguf/Qwen3-1.7B-Q4_K_M.gguf                # Qwen3-1.7B Q4_K_M, same tokenizer family
+      - -ngld
+      - "999"                                              # all draft layers on GPU (~1 GB weights)
+      - --ctx-size-draft
+      - "262144"                                           # explicit: match main slot (avoid 32K native truncation)
+      - --cache-type-k-draft
+      - q4_0                                               # draft KV precision only affects acceptance rate
+      - --cache-type-v-draft
+      - q4_0
+      - --draft
+      - "5"                                                # speculate 5 tokens per verify step
+      - --draft-p-min
+      - "0.6"                                              # lower than default 0.75 for more tries
+      - --ctx-size
+      - "262144"                                           # single 262K slot (parallel=1)
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"
+      - --parallel
+      - "1"                                                # single slot — spec decoding doesn't scale across slots
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"
+      - --kv-offload
+      - --jinja
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
+
+  # ------------------------------------------------------------
+  # Qwen3.6-35B-A3B APEX I-Balanced + FATE expert caching  (llama.cpp fork)
+  #
+  # FATE = GPU-resident expert cache with cross-layer + temporal prefetch.
+  # WSL2 fixes: cudaHostRegisterReadOnly + 48-buffer staging pool.
+  #
+  # VRAM math:
+  #   Non-expert weights:   ~4 GB
+  #   KV cache (q8_0, 4 slots × 262K, 10 attn layers):  ~5 GB
+  #   FATE pool:            ~5 GB  (~8× the ~600 MB working set → near-zero churn)
+  #   Total:               ~14 GB  →  ~10 GB headroom on 3090
+  #
+  # --fate-cache 5120: 5 GB GPU pool for expert caching.
+  # --parallel 4: 4 × 262K = 1M total context.
+  # No --no-mmap: staging pool handles async DMA from mmap'd memory.
+  # No --cache-reuse: DeltaNet hybrid arch doesn't support it.
+  # ------------------------------------------------------------
+  llama-fate-qwen36:
+    <<: *llamacpp-common
+    profiles: [llama-fate-qwen36]
+    container_name: llama-fate-qwen36
+    build: ./llamacpp-fate
+    command:
+      - --model
+      - /cache/gguf/Qwen3.6-35B-A3B-APEX-I-Balanced.gguf
+      - -ngl
+      - "999"
+      - -ot
+      - 'blk\.\d+\.ffn.*exps=CPU'                         # MoE expert tensors -> CPU RAM
+      - --fate                                             # enable FATE expert caching
+      - --fate-cache
+      - "5120"                                             # 5 GB GPU pool
+      - --ctx-size
+      - "1048576"                                          # 262144 tokens x 4 parallel slots
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q8_0
+      - --flash-attn
+      - "on"
+      - --parallel
+      - "4"
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"
+      - --kv-offload
+      - --jinja
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
