@@ -30,9 +30,19 @@ const QWEN3_DEFAULTS = { temperature: 0.6, top_p: 0.95, top_k: 20, presence_pena
 // Adding a new model = add a row here. Slot affinity is bookkept per-backend,
 // so different slot counts don't interfere with each other.
 // ---------------------------------------------------------------------------
+// Each backend: host/port + slot count + per-backend prewarm file. Each prewarm
+// file's system prompt MUST match the OpenCode-injected model name for that
+// backend's primary model (TODO: ~/src/papecode — rip the model name out of
+// the system prompt so a single prewarm works across model swaps).
 const BACKENDS = {
-  server: { name: 'server', host: '20.0.0.10', port: 11434, slots: 4 },
-  local:  { name: 'local',  host: '127.0.0.1', port: 8000,  slots: 2 },
+  server: {
+    name: 'server', host: '20.0.0.10', port: 11434, slots: 4,
+    prewarmFile: 'C:\\Users\\nickp\\prewarm-qwen36-apex.json',
+  },
+  local: {
+    name: 'local',  host: '127.0.0.1', port: 8000,  slots: 2,
+    prewarmFile: 'C:\\Users\\nickp\\prewarm-qwen35-9b.json',
+  },
 };
 const MODEL_TO_BACKEND = {
   'qwen36-apex': BACKENDS.server,
@@ -340,67 +350,53 @@ const server = http.createServer((clientReq, clientRes) => {
 });
 
 // ---------------------------------------------------------------------------
-// Prewarm: prefill the configured system prompt into all non-ephemeral slots
-// of the configured prewarm backend on startup. KV cache survives subsequent
-// requests, so the first user turn skips the 10K+ token system-prompt prefill.
+// Prewarm: prefill the per-backend prewarm file's system prompt into each
+// backend's non-ephemeral slots on startup. KV survives subsequent requests
+// so the first OpenCode turn skips the ~10K-token system-prompt prefill.
 //
-// Configurable via env vars:
-//   PREWARM_FILE     — path to prewarm.json (default: ~/prewarm.json)
-//   PREWARM_BACKEND  — which backend to prewarm (default: 'local')
-// Set PREWARM_BACKEND=none to skip.
+// PREWARM_BACKEND env var:
+//   'local' (default) — prewarm just the local backend
+//   'server'          — prewarm just the server backend
+//   'both'            — prewarm both
+//   'none'            — skip prewarm entirely
+//
+// Each backend has its own prewarmFile (set in BACKENDS). The file's model
+// field is overwritten with the backend's primary model name at warm time.
 // ---------------------------------------------------------------------------
-const PREWARM_FILE = process.env.PREWARM_FILE || 'C:\\Users\\nickp\\prewarm.json';
 const PREWARM_BACKEND_NAME = process.env.PREWARM_BACKEND || 'local';
 
-async function prewarmSlots() {
-  if (PREWARM_BACKEND_NAME === 'none') {
-    console.log(`[prewarm] disabled (PREWARM_BACKEND=none)`);
-    return;
-  }
-  const backend = BACKENDS[PREWARM_BACKEND_NAME];
-  if (!backend) {
-    console.log(`[prewarm] unknown backend ${PREWARM_BACKEND_NAME}, skipping`);
-    return;
-  }
+function primaryModelForBackend(backend) {
+  return Object.entries(MODEL_TO_BACKEND).find(([_, be]) => be.name === backend.name)?.[0];
+}
 
-  let prewarmBody;
-  try {
-    const raw = fs.readFileSync(PREWARM_FILE, 'utf8');
-    try { prewarmBody = JSON.parse(raw); }
-    catch {
-      prewarmBody = {
-        model: [...LLAMACPP_MODELS][0],
-        messages: [
-          { role: 'system', content: raw },
-          { role: 'user',   content: 'hi' },
-        ],
-      };
-    }
-  } catch {
-    console.log(`[prewarm] no prewarm file at ${PREWARM_FILE}, skipping`);
-    return;
-  }
-
-  // Use a model that routes to the requested backend
-  const targetModel = Object.entries(MODEL_TO_BACKEND)
-    .find(([_, be]) => be.name === backend.name)?.[0];
+async function prewarmBackend(backend) {
+  const targetModel = primaryModelForBackend(backend);
   if (!targetModel) {
     console.log(`[prewarm] no model maps to backend ${backend.name}, skipping`);
     return;
   }
+  if (!backend.prewarmFile) {
+    console.log(`[prewarm] no prewarmFile configured for ${backend.name}, skipping`);
+    return;
+  }
+  let prewarmBody;
+  try {
+    prewarmBody = JSON.parse(fs.readFileSync(backend.prewarmFile, 'utf8'));
+  } catch (e) {
+    console.log(`[prewarm] cannot read ${backend.prewarmFile}: ${e.message}, skipping ${backend.name}`);
+    return;
+  }
   prewarmBody.model = targetModel;
-
   if (!prewarmBody.chat_template_kwargs) {
     prewarmBody.chat_template_kwargs = { enable_thinking: true, preserve_thinking: true };
   }
-
   const msgChars = JSON.stringify(prewarmBody.messages).length;
   const ephem = ephemeralSlot(backend);
-  console.log(`[prewarm] backend=${backend.name} model=${targetModel} msg_chars=${msgChars}`);
+  console.log(`[prewarm] backend=${backend.name} model=${targetModel} file=${backend.prewarmFile.split('\\').pop()} msg_chars=${msgChars}`);
 
   for (let i = 0; i < backend.slots; i++) {
     if (i === ephem) {
-      console.log(`[prewarm] skipping slot ${i} (ephemeral)`);
+      console.log(`[prewarm] skipping ${backend.name}/slot ${i} (ephemeral)`);
       continue;
     }
     const body = JSON.stringify({ ...prewarmBody, id_slot: i, max_tokens: 1, stream: false });
@@ -432,6 +428,21 @@ async function prewarmSlots() {
     }
   }
   console.log(`[prewarm] backend=${backend.name} all slots warmed`);
+}
+
+async function prewarmSlots() {
+  if (PREWARM_BACKEND_NAME === 'none') {
+    console.log(`[prewarm] disabled (PREWARM_BACKEND=none)`);
+    return;
+  }
+  const targets = PREWARM_BACKEND_NAME === 'both'
+    ? Object.values(BACKENDS)
+    : [BACKENDS[PREWARM_BACKEND_NAME]].filter(Boolean);
+  if (targets.length === 0) {
+    console.log(`[prewarm] unknown backend ${PREWARM_BACKEND_NAME}, skipping`);
+    return;
+  }
+  for (const be of targets) await prewarmBackend(be);
 }
 
 server.listen(PROXY_PORT, '0.0.0.0', () => {
