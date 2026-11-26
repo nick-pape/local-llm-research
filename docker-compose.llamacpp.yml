@@ -36,6 +36,52 @@ x-llamacpp-common: &llamacpp-common
 services:
 
   # ------------------------------------------------------------
+  # Qwen3.5-9B Instruct  (small fleet citizen, pure GPU on 3090)
+  #
+  # Dense 9B, no MoE, no -ot offload — everything in VRAM. Designed for
+  # subagent / fan-out workloads where context matters more than parallelism
+  # (one long code review at 200K beats four short ones at 64K).
+  #
+  # VRAM math (3090, 24 GB):
+  #   Weights (Q4_K_M):                     ~5.5 GB
+  #   KV cache (k8v4, 256K × 2 slots):      ~12  GB
+  #   Compute / overhead:                   ~1.5 GB
+  #   Total:                                ~19  GB → ~5 GB headroom
+  #
+  # k8v4 = K cache q8_0, V cache q4_0. K is more sensitivity-sensitive than V,
+  # so V tolerates the heavier compression. ~1/3 KV savings vs k8v8.
+  # ------------------------------------------------------------
+  llama-qwen35-9b:
+    <<: *llamacpp-common
+    profiles: [llama-qwen35-9b]
+    container_name: llama-qwen35-9b
+    build: ./llamacpp
+    command:
+      - --model
+      - /cache/gguf/Qwen3.5-9B-Q4_K_M.gguf
+      - -ngl
+      - "999"                                              # all layers on GPU, no offload
+      - --ctx-size
+      - "524288"                                           # 262144 × 2 parallel slots (model native max per slot)
+      - --cache-type-k
+      - q8_0
+      - --cache-type-v
+      - q4_0                                               # k8v4: V tolerates more compression
+      - --flash-attn
+      - "on"
+      - --parallel
+      - "2"                                                # 2 long-context slots > 4 short ones for subagent work
+      - --batch-size
+      - "2048"
+      - --ubatch-size
+      - "512"
+      - --jinja                                            # tool-call template support
+      - --port
+      - "8000"
+      - --host
+      - 0.0.0.0
+
+  # ------------------------------------------------------------
   # Qwen3.6-35B-A3B Q4_K_M  (SWE-bench 73.4% | 262K native ctx | llama.cpp)
   # NOTE: superseded by llama-qwen36-apex as production default.
   #
